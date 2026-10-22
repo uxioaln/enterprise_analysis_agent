@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<!--
+  企业知识库 RAG 问答前端：单页 HTML（无第三方依赖）
+  - 左侧：PDF 上传 + 公司名 + 入库进度轮询
+  - 右侧：聊天对话框（fetch + ReadableStream 解析 SSE 流式问答）
+  - 顶栏：当前会话 ID + 重置会话 + 加载历史
+  通过调用同源 FastAPI 后端 /upload /tasks/{id} /chat /history/{id} 完成全链路
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>企业知识库问答</title>
+  <style>
+    /* ===== 全局样式：中文优先字体栈、浅色背景 ===== */
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+      background: #f5f6f8; color: #1f2329; font-size: 14px; line-height: 1.6;
+    }
+    button { font-family: inherit; cursor: pointer; border: none; border-radius: 6px; }
+    input, textarea { font-family: inherit; font-size: 14px; outline: none; }
+    button:disabled { cursor: not-allowed; opacity: 0.5; }
+
+    /* ===== 顶栏 ===== */
+    #topbar {
+      display: flex; align-items: center; gap: 16px;
+      padding: 12px 20px; background: #1f2329; color: #fff;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.12);
+    }
+    #topbar .title { font-size: 16px; font-weight: 600; }
+    #topbar .session { font-size: 12px; color: #8a9099; margin-left: auto; font-family: monospace; }
+    #topbar button { background: #2c333b; color: #e5e6eb; padding: 6px 12px; font-size: 12px; }
+    #topbar button:hover { background: #3a414a; }
+
+    /* ===== 主容器：左上传 + 右聊天 ===== */
+    #main { display: flex; height: calc(100% - 49px); }
+    #side {
+      width: 340px; flex-shrink: 0; background: #fff;
+      border-right: 1px solid #e5e6eb; padding: 20px; overflow-y: auto;
+    }
+    #chat-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+
+    /* ===== 左侧上传面板 ===== */
+    .panel-title { font-size: 14px; font-weight: 600; margin: 0 0 14px 0; color: #1f2329; }
+    .field { margin-bottom: 14px; }
+    .field label { display: block; margin-bottom: 6px; font-size: 12px; color: #646a73; }
+    .field input[type="text"], .field input[type="file"] {
+      width: 100%; padding: 8px 10px; border: 1px solid #d5d7de; border-radius: 6px;
+    }
+    .file-name { margin-top: 6px; font-size: 12px; color: #646a73; word-break: break-all; }
+    .btn-primary {
+      background: #3370ff; color: #fff; padding: 8px 16px; width: 100%; font-size: 13px;
+    }
+    .btn-primary:hover:not(:disabled) { background: #2860e1; }
+    .upload-status {
+      margin-top: 12px; padding: 10px; border-radius: 6px; font-size: 12px;
+      background: #f5f6f8; border: 1px solid #e5e6eb; display: none;
+    }
+    .upload-status.pending { background: #fff7e0; border-color: #ffe58f; color: #976c0a; display: block; }
+    .upload-status.success { background: #e8fff0; border-color: #95d4a8; color: #2a7a3a; display: block; }
+    .upload-status.failure { background: #ffece6; border-color: #ffab94; color: #c0392b; display: block; }
+
+    /* ===== 聊天区 ===== */
+    #messages {
+      flex: 1; overflow-y: auto; padding: 20px 24px;
+      display: flex; flex-direction: column; gap: 16px;
+    }
+    .msg { display: flex; max-width: 80%; }
+    .msg.user { margin-left: auto; justify-content: flex-end; }
+    .msg.assistant { margin-right: auto; }
+    .bubble {
+      padding: 10px 14px; border-radius: 10px; white-space: pre-wrap; word-break: break-word;
+    }
+    .msg.user .bubble { background: #3370ff; color: #fff; }
+    .msg.assistant .bubble {
+      background: #fff; border: 1px solid #e5e6eb; color: #1f2329;
+    }
+    .msg.assistant .bubble .answer { min-height: 1em; }
+    .msg.assistant .bubble .answer.pending::after {
+      content: ""; display: inline-block; width: 6px; height: 14px;
+      background: #3370ff; margin-left: 2px; animation: blink 0.8s infinite;
+      vertical-align: middle;
+    }
+    @keyframes blink { 0%,50% { opacity: 1; } 51%,100% { opacity: 0; } }
+
+    /* ===== 助手消息内的可折叠区块（推理 / 重试 / 元数据） ===== */
+    .collapsible { margin-top: 8px; font-size: 12px; border-top: 1px solid #f0f1f3; padding-top: 8px; }
+    .collapsible summary { cursor: pointer; color: #3370ff; user-select: none; }
+    .collapsible .content { margin-top: 6px; color: #4e5157; white-space: pre-wrap; }
+    .retry-block { color: #976c0a; }
+    .meta-block { color: #646a73; }
+    .meta-block .meta-line { margin: 2px 0; }
+    .meta-block .meta-line strong { color: #1f2329; }
+
+    /* ===== interrupt 裁决按钮 ===== */
+    .interrupt-box { margin-top: 8px; padding: 8px; background: #fff7e0; border: 1px solid #ffe58f; border-radius: 6px; font-size: 12px; color: #976c0a; }
+    .interrupt-box .actions { margin-top: 6px; display: flex; gap: 8px; }
+    .interrupt-box button { padding: 4px 10px; font-size: 12px; border-radius: 4px; }
+    .btn-accept { background: #2a7a3a; color: #fff; }
+    .btn-retry { background: #c0392b; color: #fff; }
+
+    /* ===== 底部输入区 ===== */
+    #composer {
+      display: flex; gap: 10px; padding: 14px 20px; background: #fff;
+      border-top: 1px solid #e5e6eb; align-items: flex-end;
+    }
+    #composer .company-input { width: 180px; flex-shrink: 0; padding: 8px 10px; border: 1px solid #d5d7de; border-radius: 6px; }
+    #composer textarea {
+      flex: 1; min-height: 38px; max-height: 140px; padding: 8px 10px;
+      border: 1px solid #d5d7de; border-radius: 6px; resize: none;
+    }
+    #composer .btn-send { background: #3370ff; color: #fff; padding: 8px 20px; font-size: 13px; }
+    #composer .btn-send:hover:not(:disabled) { background: #2860e1; }
+
+    /* ===== 错误提示 ===== */
+    .error-line { color: #c0392b; font-size: 12px; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <!-- 顶栏：标题 + 会话 ID + 操作按钮 -->
+  <div id="topbar">
+    <span class="title">企业知识库 RAG 问答</span>
+    <button id="btn-reset">重置会话</button>
+    <button id="btn-history">加载历史</button>
+    <span class="session" id="session-display">-</span>
+  </div>
+
+  <div id="main">
+    <!-- 左侧：PDF 上传入库 -->
+    <div id="side">
+      <h2 class="panel-title">上传 PDF 研报</h2>
+      <div class="field">
+        <label for="upload-company">公司名（2-50 字，必填）</label>
+        <input type="text" id="upload-company" placeholder="兴业银行" />
+      </div>
+      <div class="field">
+        <label for="upload-file">PDF 文件</label>
+        <input type="file" id="upload-file" accept=".pdf" />
+        <div class="file-name" id="upload-file-name"></div>
+      </div>
+      <button class="btn-primary" id="btn-upload">上传并入库</button>
+      <div class="upload-status" id="upload-status"></div>
+    </div>
+
+    <!-- 右侧：聊天对话框 -->
+    <div id="chat-wrap">
+      <div id="messages"></div>
+      <div id="composer">
+        <input type="text" id="chat-company" class="company-input" placeholder="公司名（必填）" />
+        <textarea id="chat-input" placeholder="问题（Enter 发送，Shift+Enter 换行）" rows="1"></textarea>
+        <button class="btn-send" id="btn-send">发送</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ===== 会话 ID 管理：首次加载生成，存 localStorage，重置按钮重新生成 =====
+    const SESSION_KEY = "rag_session_id";
+    function getSessionId() {
+      let sid = localStorage.getItem(SESSION_KEY);
+      if (!sid) { sid = newSessionId(); }
+      return sid;
+    }
+    function newSessionId() {
+      // 格式：web-{时间戳}-{随机后缀}，仅含 a-zA-Z0-9_-，满足后端校验
+      const sid = "web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+      localStorage.setItem(SESSION_KEY, sid);
+      document.getElementById("session-display").textContent = sid;
+      return sid;
+    }
+    function refreshSessionDisplay() {
+      document.getElementById("session-display").textContent = getSessionId();
+    }
+
+    // ===== DOM 引用 =====
+    const messagesEl = document.getElementById("messages");
+    const chatInput = document.getElementById("chat-input");
+    const chatCompany = document.getElementById("chat-company");
+    const uploadCompany = document.getElementById("upload-company");
+    const uploadFile = document.getElementById("upload-file");
+    const uploadFileName = document.getElementById("upload-file-name");
+    const uploadStatus = document.getElementById("upload-status");
+    const btnSend = document.getElementById("btn-send");
+    const btnUpload = document.getElementById("btn-upload");
+    const btnReset = document.getElementById("btn-reset");
+    const btnHistory = document.getElementById("btn-history");
+
+    // 同步左侧公司名到右侧输入框（上传成功后便于直接提问）
+    function syncCompanyToChat() { chatCompany.value = uploadCompany.value.trim(); }
+
+    // ===== 工具：创建助手消息气泡 =====
+    function createAssistantBubble() {
+      const msg = document.createElement("div");
+      msg.className = "msg assistant";
+      const bubble = document.createElement("div");
+      bubble.className = "bubble";
+      const answer = document.createElement("div");
+      answer.className = "answer pending";
+      bubble.appendChild(answer);
+      msg.appendChild(bubble);
+      messagesEl.appendChild(msg);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+      return { msg, bubble, answer };
+    }
+    // 工具：创建用户消息气泡
+    function createUserBubble(text) {
+      const msg = document.createElement("div");
+      msg.className = "msg user";
+      const bubble = document.createElement("div");
+      bubble.className = "bubble";
+      bubble.textContent = text;
+      msg.appendChild(bubble);
+      messagesEl.appendChild(msg);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+    // 工具：在助手气泡内追加可折叠区块
+    function appendCollapsible(bubble, title, contentText, extraClass) {
+      const wrap = document.createElement("details");
+      wrap.className = "collapsible" + (extraClass ? " " + extraClass : "");
+      const summary = document.createElement("summary");
+      summary.textContent = title;
+      const content = document.createElement("div");
+      content.className = "content";
+      content.textContent = contentText;
+      wrap.appendChild(summary);
+      wrap.appendChild(content);
+      bubble.appendChild(wrap);
+      return content;
+    }
+
+    // ===== 上传 + 入库进度轮询 =====
+    async function uploadPdf() {
+      const company = uploadCompany.value.trim();
+      if (company.length < 2 || company.length > 50) {
+        showUploadStatus("failure", "公司名长度需在 2-50 字之间");
+        return;
+      }
+      if (!uploadFile.files || !uploadFile.files[0]) {
+        showUploadStatus("failure", "请选择 PDF 文件");
+        return;
+      }
+      const file = uploadFile.files[0];
+      if (!file.name.toLowerCase().endsWith(".pdf")) {
+        showUploadStatus("failure", "仅支持 PDF 文件");
+        return;
+      }
+      const formData = new FormData();
+      formData.append("file", file);
+      formData.append("company_name", company);
+
+      btnUpload.disabled = true;
+      showUploadStatus("pending", "上传中...");
+      try {
+        const resp = await fetch("/upload", { method: "POST", body: formData });
+        if (!resp.ok) {
+          const txt = await resp.text();
+          showUploadStatus("failure", "上传失败：" + resp.status + " " + txt);
+          return;
+        }
+        const data = await resp.json();
+        showUploadStatus("pending", "已受理，任务 ID：" + data.task_id + "，正在入库...");
+        // 轮询任务状态，每 2 秒查询一次，最长 10 分钟退出
+        pollTaskStatus(data.task_id, Date.now() + 10 * 60 * 1000);
+      } catch (e) {
+        showUploadStatus("failure", "网络错误：" + e.message);
+      } finally {
+        btnUpload.disabled = false;
+      }
+    }
+    async function pollTaskStatus(taskId, deadline) {
+      if (Date.now() > deadline) {
+        showUploadStatus("pending", "入库超时，请稍后查看 /tasks/" + taskId);
+        return;
+      }
+      try {
+        const resp = await fetch("/tasks/" + taskId);
+        if (!resp.ok) { setTimeout(() => pollTaskStatus(taskId, deadline), 2000); return; }
+        const data = await resp.json();
+        if (data.status === "success") {
+          showUploadStatus("success", "入库成功！可对该公司提问");
+          syncCompanyToChat();
+        } else if (data.status === "failure") {
+          showUploadStatus("failure", "入库失败：" + (data.detail || "未知错误"));
+        } else {
+          setTimeout(() => pollTaskStatus(taskId, deadline), 2000);
+        }
+      } catch (e) {
+        setTimeout(() => pollTaskStatus(taskId, deadline), 2000);
+      }
+    }
+    function showUploadStatus(level, text) {
+      uploadStatus.className = "upload-status " + level;
+      uploadStatus.textContent = text;
+    }
+
+    // ===== 聊天发送：fetch + ReadableStream 解析 SSE =====
+    let sending = false;
+    async function sendChat(resumeDecision) {
+      if (sending) return;
+      const company = chatCompany.value.trim();
+      const questionRaw = chatInput.value.trim();
+      if (company.length < 2 || company.length > 50) {
+        flashError("请填写公司名（2-50 字）");
+        return;
+      }
+      if (!questionRaw && !resumeDecision) {
+        flashError("请输入问题");
+        return;
+      }
+      // 拼装 question：自动用英文双引号包裹公司名，满足后端校验
+      const question = resumeDecision ? questionRaw : '"' + company + '" ' + questionRaw;
+      if (!resumeDecision && (question.length < 10 || question.length > 500)) {
+        flashError("问题拼装后长度需在 10-500 字之间");
+        return;
+      }
+
+      sending = true;
+      btnSend.disabled = true;
+      if (!resumeDecision) createUserBubble(question);
+
+      const sessionId = getSessionId();
+      const body = { session_id: sessionId, question: question };
+      if (resumeDecision) body.resume_decision = resumeDecision;
+
+      const { msg, bubble, answer } = createAssistantBubble();
+      answer.classList.add("pending");
+
+      // 当前助手消息的中间状态（用于持续追加 delta / 推理 / 元数据）
+      const state = {
+        reasoningContent: null,    // 推理折叠区块的 content 节点
+        retryContent: null,        // 重试折叠区块的 content 节点
+        metaBlock: null,           // 元数据区块容器
+        retryLines: [],            // 重试各轮信息累积
+      };
+
+      try {
+        const resp = await fetch("/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!resp.ok) {
+          const txt = await resp.text();
+          answer.classList.remove("pending");
+          answer.textContent = "请求失败：" + resp.status + " " + txt;
+          return;
+        }
+        // 用 ReadableStream 逐块读取并按 SSE 协议解析事件帧
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          // SSE 事件帧之间用空行（\n\n）分隔
+          let idx;
+          while ((idx = buffer.indexOf("\n\n")) >= 0) {
+            const frame = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            handleSseFrame(frame, answer, state, bubble, sessionId, questionRaw, resumeDecision);
+          }
+        }
+      } catch (e) {
+        answer.classList.remove("pending");
+        if (e.name === "AbortError") {
+          answer.textContent += "\n[已取消]";
+        } else {
+          answer.textContent += "\n[网络错误：" + e.message + "]";
+        }
+      } finally {
+        answer.classList.remove("pending");
+        sending = false;
+        btnSend.disabled = false;
+      }
+    }
+
+    // 解析单条 SSE 事件帧：首行 event: xxx，第二行 data: {json}
+    function handleSseFrame(frame, answer, state, bubble, sessionId, questionRaw, resumeDecision) {
+      const lines = frame.split("\n");
+      let event = "", dataStr = "";
+      for (const line of lines) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+      }
+      if (!event) return;
+      let data = {};
+      try { data = dataStr ? JSON.parse(dataStr) : {}; } catch (e) { data = {}; }
+
+      switch (event) {
+        case "start":
+          // 会话开始：无内容更新，仅标记开始接收
+          break;
+        case "reasoning":
+          // 推理结果：展开为可折叠区块
+          if (!state.reasoningContent) {
+            state.reasoningContent = appendCollapsible(
+              bubble,
+              "分步推理 / 摘要",
+              (data.step_by_step_analysis || "") + "\n\n[摘要] " + (data.reasoning_summary || "")
+            );
+          }
+          break;
+        case "delta":
+          // 答案增量：追加到当前助手消息
+          answer.classList.remove("pending");
+          answer.textContent += (data.content || "");
+          messagesEl.scrollTop = messagesEl.scrollHeight;
+          break;
+        case "retry_start":
+          // 重试循环开始：初始化重试区块
+          if (!state.retryContent) {
+            state.retryContent = appendCollapsible(bubble, "重试循环", "", "retry-block");
+          }
+          state.retryLines.push("总尝试次数：" + (data.total_attempts || 0) + (data.forced_exit ? "（强制退出）" : ""));
+          state.retryContent.textContent = state.retryLines.join("\n");
+          break;
+        case "retry_reasoning": {
+          // 每轮重试的查询/置信度/反思
+          if (!state.retryContent) {
+            state.retryContent = appendCollapsible(bubble, "重试循环", "", "retry-block");
+          }
+          const conf = data.confidence || {};
+          state.retryLines.push(
+            "  轮 " + (data.attempt || 0) + " | query=" + (data.query || "") +
+            " | overall=" + (conf.overall ?? "-") +
+            " | strategy=" + (data.strategy || "") +
+            " | critique=" + (data.critique || "")
+          );
+          state.retryContent.textContent = state.retryLines.join("\n");
+          break;
+        }
+        case "retry_success":
+          // 重试结束：最终置信度
+          if (state.retryContent) {
+            const fc = data.final_confidence || {};
+            state.retryLines.push("最终 overall=" + (fc.overall ?? "-") + (data.forced_exit ? "（强制退出）" : ""));
+            state.retryContent.textContent = state.retryLines.join("\n");
+          }
+          break;
+        case "interrupt": {
+          // 人机中断：弹出裁决按钮，用户点击后用 resume_decision 续跑
+          answer.classList.remove("pending");
+          const box = document.createElement("div");
+          box.className = "interrupt-box";
+          box.textContent = "低置信度，需人工裁决。payload=" + JSON.stringify(data.payload || {});
+          const actions = document.createElement("div");
+          actions.className = "actions";
+          const btnAccept = document.createElement("button");
+          btnAccept.className = "btn-accept";
+          btnAccept.textContent = "采纳当前答案";
+          btnAccept.onclick = () => { box.remove(); sendChat("accept"); };
+          const btnRetry = document.createElement("button");
+          btnRetry.className = "btn-retry";
+          btnRetry.textContent = "继续改写重试";
+          btnRetry.onclick = () => { box.remove(); sendChat("retry"); };
+          actions.appendChild(btnAccept);
+          actions.appendChild(btnRetry);
+          box.appendChild(actions);
+          bubble.appendChild(box);
+          break;
+        }
+        case "done": {
+          // 完成：补全元数据（引用 / 置信度 / 耗时 / 工具轨迹）
+          answer.classList.remove("pending");
+          if (!state.metaBlock) {
+            state.metaBlock = document.createElement("div");
+            state.metaBlock.className = "collapsible meta-block";
+            const summary = document.createElement("summary");
+            summary.textContent = "元数据 / 引用";
+            state.metaBlock.appendChild(summary);
+            bubble.appendChild(state.metaBlock);
+          }
+          const meta = state.metaBlock;
+          const conf = data.confidence || {};
+          const confLine = document.createElement("div");
+          confLine.className = "meta-line";
+          confLine.innerHTML = "<strong>置信度</strong> overall=" + (conf.overall ?? "-") +
+            " | retrieval=" + (conf.retrieval_confidence ?? "-") +
+            " | faithfulness=" + (conf.faithfulness ?? "-") +
+            " | completeness=" + (conf.completeness ?? "-");
+          meta.appendChild(confLine);
+
+          const elapsed = document.createElement("div");
+          elapsed.className = "meta-line";
+          elapsed.innerHTML = "<strong>耗时</strong> " + (data.elapsed_seconds ?? "-") + " s";
+          meta.appendChild(elapsed);
+
+          if (data.relevant_pages && data.relevant_pages.length) {
+            const pages = document.createElement("div");
+            pages.className = "meta-line";
+            pages.innerHTML = "<strong>引用页码</strong> " + data.relevant_pages.join(", ");
+            meta.appendChild(pages);
+          }
+          if (data.references && data.references.length) {
+            const refs = document.createElement("div");
+            refs.className = "meta-line";
+            refs.innerHTML = "<strong>引用片段</strong>\n" + data.references.join("\n---\n");
+            meta.appendChild(refs);
+          }
+          if (data.tool_trace && data.tool_trace.length) {
+            const tools = document.createElement("div");
+            tools.className = "meta-line";
+            tools.innerHTML = "<strong>工具轨迹</strong> " + data.tool_trace.map(t => t.name || JSON.stringify(t)).join(", ");
+            meta.appendChild(tools);
+          }
+          if (data.forced_exit) {
+            const fe = document.createElement("div");
+            fe.className = "meta-line";
+            fe.innerHTML = "<strong>强制退出</strong> 重试循环已达上限";
+            meta.appendChild(fe);
+          }
+          break;
+        }
+        case "error": {
+          // 错误事件：根据 type 给出对应文案
+          answer.classList.remove("pending");
+          const typeMap = {
+            timeout: "模型响应超时，请重试",
+            rate_limit: "请求过频，稍后再试",
+            business: data.message || "业务异常",
+            internal: "系统内部错误",
+          };
+          const line = document.createElement("div");
+          line.className = "error-line";
+          line.textContent = "[错误] " + (typeMap[data.type] || data.message || "未知错误");
+          bubble.appendChild(line);
+          break;
+        }
+      }
+    }
+
+    // ===== 加载历史 =====
+    async function loadHistory() {
+      const sessionId = getSessionId();
+      try {
+        const resp = await fetch("/history/" + sessionId);
+        if (resp.status === 404) {
+          flashError("当前会话暂无历史");
+          return;
+        }
+        if (!resp.ok) { flashError("加载历史失败：" + resp.status); return; }
+        const data = await resp.json();
+        // 清空当前消息区，回填历史问答
+        messagesEl.innerHTML = "";
+        for (const r of data.records) {
+          createUserBubble(r.question);
+          const { bubble, answer } = createAssistantBubble();
+          answer.classList.remove("pending");
+          answer.textContent = r.answer || "";
+          if (r.step_by_step_analysis || r.reasoning_summary) {
+            appendCollapsible(bubble, "分步推理 / 摘要",
+              (r.step_by_step_analysis || "") + "\n\n[摘要] " + (r.reasoning_summary || ""));
+          }
+          // 元数据折叠
+          const conf = r.confidence || {};
+          if (conf.overall !== undefined || r.elapsed_seconds || (r.relevant_pages && r.relevant_pages.length)) {
+            const meta = document.createElement("div");
+            meta.className = "collapsible meta-block";
+            const summary = document.createElement("summary");
+            summary.textContent = "元数据 / 引用";
+            meta.appendChild(summary);
+            if (conf.overall !== undefined) {
+              const line = document.createElement("div");
+              line.className = "meta-line";
+              line.innerHTML = "<strong>置信度</strong> overall=" + conf.overall;
+              meta.appendChild(line);
+            }
+            if (r.elapsed_seconds) {
+              const line = document.createElement("div");
+              line.className = "meta-line";
+              line.innerHTML = "<strong>耗时</strong> " + r.elapsed_seconds + " s";
+              meta.appendChild(line);
+            }
+            if (r.relevant_pages && r.relevant_pages.length) {
+              const line = document.createElement("div");
+              line.className = "meta-line";
+              line.innerHTML = "<strong>引用页码</strong> " + r.relevant_pages.join(", ");
+              meta.appendChild(line);
+            }
+            bubble.appendChild(meta);
+          }
+        }
+      } catch (e) {
+        flashError("网络错误：" + e.message);
+      }
+    }
+
+    // ===== 临时错误提示（输入框下方短暂闪现） =====
+    let flashTimer = null;
+    function flashError(msg) {
+      let el = document.getElementById("flash-error");
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "flash-error";
+        el.style.cssText = "position:fixed;bottom:70px;left:50%;transform:translateX(-50%);background:#c0392b;color:#fff;padding:8px 14px;border-radius:6px;font-size:12px;z-index:100;";
+        document.body.appendChild(el);
+      }
+      el.textContent = msg;
+      if (flashTimer) clearTimeout(flashTimer);
+      flashTimer = setTimeout(() => { el.remove(); }, 2500);
+    }
+
+    // ===== 事件绑定 =====
+    btnSend.addEventListener("click", () => sendChat(null));
+    chatInput.addEventListener("keydown", (e) => {
+      // Enter 发送，Shift+Enter 换行
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendChat(null);
+      }
+    });
+    chatInput.addEventListener("input", () => {
+      // 自动伸缩高度
+      chatInput.style.height = "auto";
+      chatInput.style.height = Math.min(140, chatInput.scrollHeight) + "px";
+    });
+    btnUpload.addEventListener("click", uploadPdf);
+    uploadFile.addEventListener("change", () => {
+      uploadFileName.textContent = uploadFile.files && uploadFile.files[0] ? uploadFile.files[0].name : "";
+    });
+    btnReset.addEventListener("click", () => {
+      if (!confirm("重置会话将清空当前会话 ID，确认？")) return;
+      messagesEl.innerHTML = "";
+      newSessionId();
+    });
+    btnHistory.addEventListener("click", loadHistory);
+
+    // ===== 启动：显示当前会话 ID =====
+    refreshSessionDisplay();
+  </script>
+</body>
+</html>

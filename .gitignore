@@ -202,3 +202,9 @@ data/eval/
 
 # Redis 本地持久化数据
 data/redis/
+
+# 本地运行时数据
+/data/checkpoints.sqlite
+/data/checkpoints.sqlite-wal
+/data/checkpoints.sqlite-shm
+/data/langfuse/

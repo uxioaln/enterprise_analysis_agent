@@ -14,6 +14,11 @@ class ChatRequest(BaseModel):
     """POST /chat 请求体"""
     session_id: str = Field(..., description="会话 ID，用于关联同一会话的多轮问答，长度 3-64，仅允许字母、数字、下划线与连字符")
     question: str = Field(..., description="用户问题，需用英文双引号包裹公司名，长度 10-500")
+    resume_decision: Optional[str] = Field(
+        default=None,
+        description="人机中断裁决（仅上一轮返回 interrupt 后携带）：accept=采纳当前最佳答案结束，retry=继续改写重试；"
+                    "携带时 question 仍需传原问题但不参与重跑，图从 checkpointer 断点恢复",
+    )
 
     @field_validator("session_id")
     @classmethod
@@ -33,6 +38,16 @@ class ChatRequest(BaseModel):
             raise ValueError("问题长度需在 10-500 个字符之间")
         if not _QUOTED_COMPANY_PATTERN.search(v):
             raise ValueError("问题中必须使用英文双引号包裹公司名")
+        return v
+
+    @field_validator("resume_decision")
+    @classmethod
+    def validate_resume_decision(cls, v: Optional[str]) -> Optional[str]:
+        """校验人机中断裁决：仅允许 accept / retry"""
+        if v is None:
+            return v
+        if v not in ("accept", "retry"):
+            raise ValueError("resume_decision 仅允许 accept 或 retry")
         return v
 
 
@@ -68,6 +83,11 @@ class ChatResponse(BaseModel):
     confidence: Optional[ConfidenceScore] = None
     retry_metadata: Optional[RetryMetadata] = None
     forced_exit: bool = False
+    # 人机 interrupt：retry_loop.human_review 开启且低置信度时图挂起，
+    # interrupted=True 且 interrupt_payload 携带裁决上下文（轮次/置信度/反思），
+    # 客户端携带 resume_decision 重新请求即可从断点恢复
+    interrupted: bool = False
+    interrupt_payload: Optional[Any] = None
 
 
 class QARecord(BaseModel):

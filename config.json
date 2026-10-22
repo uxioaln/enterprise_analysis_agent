@@ -42,6 +42,18 @@
     "max_retries": 2,
     "threshold": 0.8,
     "eval_model": "qwen3.8-max",
-    "rewrite_model": "qwen3.8-max"
+    "rewrite_model": "qwen3.8-max",
+    "human_review": false
+  },
+  "context_compression": {
+    "enable_l1": false,
+    "enable_l2": true,
+    "l2_max_rounds": 4,
+    "l2_strategy": "llm",
+    "l2_summary_model": "qwen-plus",
+    "l2_summary_max_chars": 600,
+    "enable_session_facts": true,
+    "session_facts_max": 50,
+    "session_facts_model": "gpt-4o"
   }
 }

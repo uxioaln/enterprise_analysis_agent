@@ -75,6 +75,31 @@ async def init_db(db_path: Path = DB_PATH) -> None:
             ON chat_history(session_id, created_at DESC)
             """
         )
+        # 会话关键事实表：从每轮问答中抽取的原子事实（公司名/文档名/年份/关键数字/结论），
+        # 检索时随 L2 摘要一起注入 prompt。
+        # status 取值：active（生效中）/ superseded（已被更新取代）/ deleted（已被否定删除）；
+        # UPDATE 操作原地更新并保留 prev_text（旧文本），保持 fact_id 稳定可追溯。
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS session_facts (
+                fact_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                fact_text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                prev_text TEXT DEFAULT '',
+                version INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_facts_session
+            ON session_facts(session_id, status)
+            """
+        )
 
         # 旧库迁移：CREATE TABLE IF NOT EXISTS 不会为已存在的旧表补列，
         # 这里按现有列名动态补加缺失列（幂等，列已存在时跳过），避免历史库
@@ -237,11 +262,150 @@ class SQLiteSessionStorage:
             await db.execute(
                 "DELETE FROM chat_history WHERE session_id = ?", (session_id,)
             )
+            # 显式删除该会话的全部关键事实（外键 CASCADE 兜底，双重保证）
+            await db.execute(
+                "DELETE FROM session_facts WHERE session_id = ?", (session_id,)
+            )
             cursor = await db.execute(
                 "DELETE FROM sessions WHERE session_id = ?", (session_id,)
             )
             await db.commit()
             return cursor.rowcount > 0
+
+    async def get_l2_summary(self, session_id: str) -> tuple:
+        """读取 L2 LLM 滚动摘要状态：(摘要文本, 已覆盖历史轮数)。
+
+        状态存放在 sessions.metadata JSON 的 l2_summary / l2_summary_covered 键，
+        与其他 metadata 键共存互不影响；会话不存在或 JSON 损坏时返回 ("", 0)。
+        """
+        async with get_db(self.db_path) as db:
+            cursor = await db.execute(
+                "SELECT metadata FROM sessions WHERE session_id = ?", (session_id,)
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return ("", 0)
+            try:
+                meta = json.loads(row["metadata"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                return ("", 0)
+            return (
+                str(meta.get("l2_summary", "") or ""),
+                int(meta.get("l2_summary_covered", 0) or 0),
+            )
+
+    async def set_l2_summary(self, session_id: str, summary: str, covered_rounds: int) -> None:
+        """写入 L2 LLM 滚动摘要状态：合并进 sessions.metadata，不覆盖其他键。
+
+        会话不存在时自动创建（与 append_record 的幂等建会话行为一致）。
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        async with get_db(self.db_path) as db:
+            cursor = await db.execute(
+                "SELECT metadata FROM sessions WHERE session_id = ?", (session_id,)
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                # 会话不存在：插入新行，metadata 直接初始化为摘要状态
+                await db.execute(
+                    "INSERT INTO sessions (session_id, created_at, updated_at, metadata) VALUES (?, ?, ?, ?)",
+                    (
+                        session_id, now, now,
+                        json.dumps(
+                            {"l2_summary": summary, "l2_summary_covered": covered_rounds},
+                            ensure_ascii=False,
+                        ),
+                    ),
+                )
+            else:
+                # 合并写：先读出现有 metadata，仅更新 L2 摘要两个键
+                try:
+                    meta = json.loads(row["metadata"] or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    meta = {}
+                meta["l2_summary"] = summary
+                meta["l2_summary_covered"] = covered_rounds
+                await db.execute(
+                    "UPDATE sessions SET metadata = ?, updated_at = ? WHERE session_id = ?",
+                    (json.dumps(meta, ensure_ascii=False), now, session_id),
+                )
+            await db.commit()
+
+    # ------------------------------------------------------------------ #
+    # 会话关键事实（session_facts）CRUD：供 src/session_facts.py 裁决器调用
+    # ------------------------------------------------------------------ #
+
+    async def get_active_facts(self, session_id: str) -> List[dict]:
+        """读取指定会话的全部生效中（active）关键事实，按 fact_id 升序返回。
+
+        返回字段：fact_id / fact_text / version / created_at / updated_at。
+        会话级数据量小（上限几十条），一次性全量读出，候选匹配在内存中完成。
+        """
+        async with get_db(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                SELECT fact_id, fact_text, version, created_at, updated_at
+                FROM session_facts
+                WHERE session_id = ? AND status = 'active'
+                ORDER BY fact_id ASC
+                """,
+                (session_id,),
+            )
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]
+
+    async def insert_fact(self, session_id: str, fact_text: str) -> int:
+        """插入一条新的关键事实（ADD 操作），返回自增 fact_id。
+
+        会话不存在时自动创建（与 append_record 的幂等建会话行为一致）。
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        async with get_db(self.db_path) as db:
+            # 幂等保证会话存在，避免外键约束插入失败
+            cursor = await db.execute(
+                "SELECT session_id FROM sessions WHERE session_id = ?", (session_id,)
+            )
+            if await cursor.fetchone() is None:
+                await db.execute(
+                    "INSERT INTO sessions (session_id, created_at, updated_at) VALUES (?, ?, ?)",
+                    (session_id, now, now),
+                )
+            cursor = await db.execute(
+                """
+                INSERT INTO session_facts (session_id, fact_text, status, created_at, updated_at)
+                VALUES (?, ?, 'active', ?, ?)
+                """,
+                (session_id, fact_text, now, now),
+            )
+            await db.commit()
+            return int(cursor.lastrowid)
+
+    async def update_fact(self, fact_id: int, new_text: str) -> None:
+        """原地更新一条事实（UPDATE 操作）：旧文本存入 prev_text，version 自增。
+
+        保持 fact_id 稳定（优于 DELETE+ADD），便于追溯变更历史。
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        async with get_db(self.db_path) as db:
+            await db.execute(
+                """
+                UPDATE session_facts
+                SET prev_text = fact_text, fact_text = ?, version = version + 1, updated_at = ?
+                WHERE fact_id = ?
+                """,
+                (new_text, now, fact_id),
+            )
+            await db.commit()
+
+    async def mark_fact_status(self, fact_id: int, status: str) -> None:
+        """标记事实状态（DELETE 操作置 'deleted'），仅更新状态与时间戳。"""
+        now = datetime.now(timezone.utc).isoformat()
+        async with get_db(self.db_path) as db:
+            await db.execute(
+                "UPDATE session_facts SET status = ?, updated_at = ? WHERE fact_id = ?",
+                (status, now, fact_id),
+            )
+            await db.commit()
 
     async def list_sessions(self, limit: int = 100, offset: int = 0) -> List[dict]:
         """列出会话元数据，按最近活跃倒序，支持分页。"""

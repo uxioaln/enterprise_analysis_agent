@@ -85,6 +85,24 @@ class SessionStorage(Protocol):
 
     async def list_sessions(self, limit: int = 100, offset: int = 0) -> List[dict]: ...
 
+    async def get_l2_summary(self, session_id: str) -> tuple: ...
+    """读取 L2 LLM 滚动摘要状态，返回 (摘要文本, 已覆盖历史轮数)；无状态返回 ("", 0)。"""
+
+    async def set_l2_summary(self, session_id: str, summary: str, covered_rounds: int) -> None: ...
+    """写入 L2 LLM 滚动摘要状态（摘要文本 + 已覆盖历史轮数）。"""
+
+    async def get_active_facts(self, session_id: str) -> List[dict]: ...
+    """读取会话全部生效中关键事实（fact_id/fact_text/version/...），按 fact_id 升序。"""
+
+    async def insert_fact(self, session_id: str, fact_text: str) -> int: ...
+    """插入一条新关键事实（ADD），返回 fact_id。"""
+
+    async def update_fact(self, fact_id: int, new_text: str) -> None: ...
+    """原地更新事实文本（UPDATE）：保留旧文本，version 自增，fact_id 不变。"""
+
+    async def mark_fact_status(self, fact_id: int, status: str) -> None: ...
+    """标记事实状态（DELETE 置 'deleted'）。"""
+
 
 # --------------------------------------------------------------------------- #
 # 异步内存实现（开发/测试默认后端）
@@ -103,6 +121,12 @@ class InMemorySessionStorage:
     def __init__(self) -> None:
         # session_id -> 该会话的问答记录列表（dict）
         self._data: dict[str, list] = defaultdict(list)
+        # session_id -> (L2 LLM 滚动摘要文本, 摘要已覆盖的历史轮数)
+        self._l2_summaries: dict[str, tuple] = {}
+        # session_id -> 该会话的关键事实列表（dict，字段与 SQLite 后端对齐）
+        self._facts: dict[str, list] = defaultdict(list)
+        # 全局自增 fact_id 计数器（模拟 SQLite AUTOINCREMENT，跨会话唯一）
+        self._fact_seq = 0
         self._lock = Lock()
 
     async def get_or_create_session(self, session_id: str) -> dict:
@@ -149,7 +173,75 @@ class InMemorySessionStorage:
         with self._lock:
             existed = session_id in self._data
             self._data.pop(session_id, None)
+            # 同步清理该会话的 L2 摘要状态，避免残留
+            self._l2_summaries.pop(session_id, None)
+            # 同步清理该会话的关键事实，避免残留
+            self._facts.pop(session_id, None)
             return existed
+
+    async def get_l2_summary(self, session_id: str) -> tuple:
+        """读取 L2 LLM 滚动摘要状态：(摘要文本, 已覆盖轮数)，无状态返回 ("", 0)。"""
+        with self._lock:
+            return self._l2_summaries.get(session_id, ("", 0))
+
+    async def set_l2_summary(self, session_id: str, summary: str, covered_rounds: int) -> None:
+        """写入 L2 LLM 滚动摘要状态。"""
+        with self._lock:
+            self._l2_summaries[session_id] = (summary, covered_rounds)
+
+    # ------------------------------------------------------------------ #
+    # 会话关键事实（session_facts）CRUD：与 SQLite 后端接口对齐
+    # ------------------------------------------------------------------ #
+
+    async def get_active_facts(self, session_id: str) -> List[dict]:
+        """读取会话全部生效中关键事实，按 fact_id 升序（返回副本）。"""
+        with self._lock:
+            return [
+                dict(f) for f in self._facts.get(session_id, [])
+                if f.get("status") == "active"
+            ]
+
+    async def insert_fact(self, session_id: str, fact_text: str) -> int:
+        """插入一条新关键事实（ADD），返回自增 fact_id。"""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._fact_seq += 1
+            fact_id = self._fact_seq
+            self._facts[session_id].append({
+                "fact_id": fact_id,
+                "session_id": session_id,
+                "fact_text": fact_text,
+                "status": "active",
+                "prev_text": "",
+                "version": 1,
+                "created_at": now,
+                "updated_at": now,
+            })
+            return fact_id
+
+    async def update_fact(self, fact_id: int, new_text: str) -> None:
+        """原地更新事实文本（UPDATE）：旧文本存入 prev_text，version 自增。"""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            for facts in self._facts.values():
+                for f in facts:
+                    if f["fact_id"] == fact_id:
+                        f["prev_text"] = f["fact_text"]
+                        f["fact_text"] = new_text
+                        f["version"] += 1
+                        f["updated_at"] = now
+                        return
+
+    async def mark_fact_status(self, fact_id: int, status: str) -> None:
+        """标记事实状态（DELETE 置 'deleted'），仅更新状态与时间戳。"""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            for facts in self._facts.values():
+                for f in facts:
+                    if f["fact_id"] == fact_id:
+                        f["status"] = status
+                        f["updated_at"] = now
+                        return
 
     async def list_sessions(self, limit: int = 100, offset: int = 0) -> List[dict]:
         with self._lock:

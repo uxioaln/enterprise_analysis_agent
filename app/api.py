@@ -5,7 +5,7 @@ from pathlib import Path
 
 from celery.result import AsyncResult
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from app.celery_app import celery_app
 from app.schemas import (
@@ -19,7 +19,6 @@ from app.schemas import (
 from app.services import PipelineService, process_chat
 from app.storage import SessionStorage
 from app.tasks import parse_and_index_pdf
-from fastapi.responses import RedirectResponse
 
 router = APIRouter()
 
@@ -43,8 +42,14 @@ def get_storage(request: Request) -> SessionStorage:
 
 # ---------- 接口 ----------
 @router.get("/", include_in_schema=False)
-async def root() -> RedirectResponse:
-    return RedirectResponse(url="/docs")
+async def root():
+    """根路径直接返回前端聊天页面（static/index.html）。
+
+    Swagger 已在 app.main.create_app 中通过 docs_url=None 关闭，
+    故不再重定向到 /docs，而是直接给使用者展示 agent 问答前端。
+    """
+    index_path = Path(__file__).resolve().parent.parent / "static" / "index.html"
+    return FileResponse(index_path)
 
 @router.post("/upload", response_model=TaskSubmitResponse, status_code=202)
 async def upload_pdf(
@@ -143,8 +148,22 @@ async def chat(
     if not stream:
         # 非流式：同步获取完整答案后一次性返回标准 JSON（ChatResponse 模型）
         t0 = time.time()
-        answer_dict = await service.answer_question(body.question)
+        answer_dict = await service.answer_question(
+            body.question,
+            session_id=body.session_id,
+            resume_decision=body.resume_decision,
+        )
         elapsed = time.time() - t0
+        # 人机 interrupt 挂起：图已落断点，直接返回 interrupt 负载，不写会话历史；
+        # 客户端携带 resume_decision 重新请求即可从断点恢复
+        if answer_dict.get("interrupted"):
+            return ChatResponse(
+                session_id=body.session_id,
+                question=body.question,
+                elapsed_seconds=round(elapsed, 2),
+                interrupted=True,
+                interrupt_payload=answer_dict.get("interrupt"),
+            )
         # 异步写入会话历史（完整保留推理与引用字段 + 重试元数据）
         retry_meta = answer_dict.get("retry_metadata")
         forced_exit = bool(retry_meta.get("forced_exit", False)) if isinstance(retry_meta, dict) else False
@@ -177,9 +196,11 @@ async def chat(
             forced_exit=forced_exit,
         )
 
-    # 注入 Request 对象供 process_chat 检测客户端断开，断开后立即取消模型流
+    # 注入 Request 对象供 process_chat 检测客户端断开，断开后立即取消模型流；
+    # resume_decision 透传用于人机 interrupt 后的断点恢复
     generator = process_chat(
-        service, storage, body.session_id, body.question, request=request
+        service, storage, body.session_id, body.question,
+        request=request, resume_decision=body.resume_decision,
     )
     return StreamingResponse(
         generator,

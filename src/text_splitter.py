@@ -304,7 +304,14 @@ class TextSplitter():
         print(f"共处理 {len(cl_paths)} 个 content_list.json")
 
     def _table_to_text(self, table_item: Dict) -> str:
-        """把 content_list 中的 table item 转为可被检索/嵌入的文本描述。"""
+        """把 content_list 中的 table item 转为可被检索/嵌入的文本描述。
+
+        保留原"剥 HTML 标签后空格拼接"实现。曾尝试改为 lxml 行列对齐 +
+        混合拼接以提升 LLM 可读性，但 30 题评测显示该改动让 embedding
+        检索置信度下降（"|" 符号与列名稀释 query 关键词），误拒答率
+        反而从 7.4% 升至 22.2%，故回滚到本实现。相关分析与 v2 数据保留
+        在 data/stock_data/databases/chunked_reports_v2/ 备查。
+        """
         parts = []
         caption = table_item.get('table_caption') or []
         if isinstance(caption, list) and caption:

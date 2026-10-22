@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""工具按需加载 Agent（基于 LangGraph StateGraph 实现，单步，不接 checkpointer）。
+"""工具按需加载 Agent（基于 LangGraph StateGraph 实现，置信度校验与重试内置于图内，接 checkpointer）。
 
 代码模式参考 deer-flow 的 Skills 渐进式披露机制，用 LangGraph 的 StateGraph
 替代手写 if-else 编排，使流程成为一张可被 LangGraph 运行时驱动的图。
@@ -17,6 +17,23 @@
   load_schema  (Step2 动态加载)：确认工具后从目录加载完整Schema（参数+返回值）并抽取调用参数；
   execute_tool (Step2 执行 + Step3 清理)：执行检索，结束后立即剔除完整Schema，仅保留结果摘要；
   generate     (生成)：上下文中已无完整Schema，仅凭检索结果生成最终答案。
+
+置信度校验与自动重试（条件边回环，retry_loop.enable 开关控制，默认关闭）：
+  evaluate     (三维置信度评估)：对 (query, contexts, answer) 打分并记录每轮元数据，
+               全程保留 overall 最高的一轮为最佳答案；
+  human_gate   (人机 interrupt，retry_loop.human_review 开关，默认关闭)：低置信度且
+               重试次数未用尽时 interrupt 等待人工裁决，accept=采纳当前答案结束，
+               retry=继续改写重试；
+  rewrite_query(查询改写)：基于评估反思改写查询，清空工具调用状态后回到 select_tool
+               重新走"选工具->抽参->检索->生成"；
+  finalize     (收尾)：把历史最佳答案写回 answer_dict，附 confidence 与 retry_metadata，
+               达到最大重试次数仍未达标时标记 forced_exit。
+
+断点续跑与人机中断：图编译时挂共享 SqliteSaver checkpointer（落盘 data/checkpoints.sqlite），
+  每个超步自动落 checkpoint；thread_id 取会话 session_id，interrupt 后可用
+  Command(resume=...) 从断点继续，进程重启后断点仍可恢复。serde 启用 pickle_fallback
+  以支持 state 中的 RagToolSpec（含函数句柄）。CHECKPOINTER_BACKEND=memory 可回退进程内
+  InMemorySaver（单元测试/调试用）。
 """
 from __future__ import annotations
 
@@ -28,16 +45,17 @@ from typing import TypedDict
 from json_repair import repair_json
 from langgraph.graph import StateGraph, END
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command, interrupt
 
 MAX_RESULTS = 5  # 单次搜索最多返回的候选数，与 deer-flow SkillCatalog 保持一致
 
 
-# ── State：图的共享状态（单步路由，无多轮回环）──
+# ── State：图的共享状态（线性主链 + 置信度重试回环）──
 
 
 class AgentState(TypedDict, total=False):
-    """LangGraph 图状态。各节点读取/写入此结构，驱动 select→load→execute→generate 流转。"""
-    question: str            # 用户原始问题
+    """LangGraph 图状态。各节点读取/写入此结构，驱动主链与重试回环流转。"""
+    question: str            # 当前轮问题（重试回环中会被改写，首轮即原始问题）
     kind: str                # 答案类型：string/number/boolean/names
     history: list | None      # 前序多轮问答记录，generate 节点拼入多轮上下文
     tool_name: str | None    # Step1 选定的工具名
@@ -47,6 +65,22 @@ class AgentState(TypedDict, total=False):
     answer_dict: dict | None  # generate 节点产出的最终答案
     tool_trace: list[str]    # 清理后保留的"调用结果摘要"（不含Schema）
     error: str | None         # 节点异常时写入，供下游感知
+    # ── 置信度校验与重试回环字段（enable_retry=False 时不参与流转）──
+    original_question: str        # 首轮原始问题，改写循环中保持不变
+    enable_retry: bool            # 是否启用置信度重试回环（False 时 generate 直出 END）
+    max_retries: int              # 最大重试次数（不含首轮，默认 2 即最多 3 轮）
+    confidence_threshold: float   # 综合置信度阈值，overall 高于此值即停止
+    retry_eval_model: str         # 置信度评估模型
+    retry_rewrite_model: str      # 查询改写模型
+    human_review: bool            # 低置信度时是否 interrupt 等待人工裁决
+    human_accepted: bool          # 人工裁决结果：True=采纳当前答案结束
+    attempt: int                  # 已完成的"检索+生成"轮数（从 0 计，evaluate 递增）
+    confidence: dict | None       # 最近一轮置信度评估结果（ConfidenceScore.to_dict()）
+    retry_metadata: list[dict]    # 每轮元数据：attempt/query/confidence/critique/strategy/rationale
+    best_answer_dict: dict | None # 历史 overall 最高轮的答案
+    best_confidence: dict | None  # 历史 overall 最高轮的置信度
+    best_overall: float           # 历史最高 overall 分
+    forced_exit: bool             # 达到最大重试次数仍未达标，强制退出标记
 
 
 # ── RAG 工具定义：dataclass 保持 frozen，handler 为检索处理函数 ──
@@ -317,31 +351,253 @@ def _make_nodes(processor, model: str):
         answer_dict["tool_trace"] = list(tool_trace)  # 仅摘要，不含Schema
         return {"answer_dict": answer_dict}
 
-    return select_tool, load_schema, execute_tool, generate
+    def evaluate_answer(state: AgentState) -> dict:
+        """三维置信度评估：对 (当前查询, 检索上下文, 答案) 打分。
+
+        每轮记录元数据（attempt/query/confidence/critique/strategy/rationale），
+        并维护历史 overall 最高的一轮为最佳答案，供 finalize 收尾采纳。
+        评估器内部已对 LLM 失败做启发式降级，不抛异常阻塞主链路。
+        """
+        # 延迟导入，避免 app -> src 的加载期依赖
+        from src.retrieval_evaluator import evaluate as evaluate_confidence
+
+        results = state.get("results") or []
+        contexts = [r["text"] for r in results]
+        answer_dict = state.get("answer_dict") or {}
+        eval_model = state.get("retry_eval_model") or "qwen-plus"
+        conf = evaluate_confidence(state["question"], contexts, answer_dict, model=eval_model)
+
+        attempt = int(state.get("attempt", 0)) + 1
+        print(f"[重试循环] 第 {attempt} 轮置信度: overall={conf.overall:.2f}, "
+              f"retrieval={conf.retrieval_confidence:.2f}, "
+              f"faithfulness={conf.faithfulness:.2f}, "
+              f"completeness={conf.completeness:.2f}")
+
+        rounds = [dict(r) for r in (state.get("retry_metadata") or [])]
+        rounds.append({
+            "attempt": attempt,
+            "query": state["question"],
+            "confidence": conf.to_dict(),
+            "critique": conf.critique,
+            "strategy": "",
+            "rationale": "",
+        })
+        updates: dict = {
+            "attempt": attempt,
+            "confidence": conf.to_dict(),
+            "retry_metadata": rounds,
+        }
+        # 保留历史最优答案（overall 最高的一轮）
+        if conf.overall > float(state.get("best_overall", -1.0)):
+            updates["best_answer_dict"] = dict(answer_dict)
+            updates["best_confidence"] = conf.to_dict()
+            updates["best_overall"] = conf.overall
+        return updates
+
+    def human_gate(state: AgentState) -> dict:
+        """人机 interrupt 闸门：低置信度且重试次数未用尽时挂起，等待人工裁决。
+
+        interrupt 会让 invoke 立即返回（state 中带 __interrupt__），图状态已落
+        checkpoint；调用方后续用同一 thread_id + Command(resume=...) 恢复执行，
+        本节点从头重跑、interrupt 返回裁决值。裁决语义：
+          "accept" -> human_accepted=True，路由到 finalize 采纳当前最佳答案结束；
+          其他（如 "retry"）-> 路由到 rewrite_query 继续改写重试。
+        """
+        decision = interrupt({
+            "type": "low_confidence",
+            "attempt": state.get("attempt", 0),
+            "query": state["question"],
+            "confidence": state.get("confidence") or {},
+            "critique": (state.get("confidence") or {}).get("critique", ""),
+            "options": ["accept", "retry"],
+        })
+        return {"human_accepted": str(decision).strip().lower() == "accept"}
+
+    def rewrite_query_node(state: AgentState) -> dict:
+        """查询改写：基于评估反思（critique）改写查询，清空工具调用状态后回到
+        select_tool 重新走"选工具 -> 抽参 -> 检索 -> 生成"。
+
+        改写器内部已做相似度防死循环与异常降级（追加限定词），不抛异常。
+        """
+        # 延迟导入，避免 app -> src 的加载期依赖
+        from src.query_rewriter import rewrite_query
+
+        results = state.get("results") or []
+        contexts = [r["text"] for r in results]
+        docs_summary = "\n".join(contexts[:3])[:1000] if contexts else ""
+        rewrite_model = state.get("retry_rewrite_model") or "qwen-plus"
+        rewritten = rewrite_query(
+            original_query=state.get("original_question") or state["question"],
+            current_query=state["question"],
+            critique=(state.get("confidence") or {}).get("critique", ""),
+            prev_docs_summary=docs_summary,
+            model=rewrite_model,
+        )
+        print(f"[重试循环] 改写结果: {rewritten.rewritten_query} (策略: {rewritten.rewrite_strategy})")
+
+        # 把改写信息回填到最近一轮元数据（与库级链路 retry_metadata 结构一致）
+        rounds = [dict(r) for r in (state.get("retry_metadata") or [])]
+        if rounds:
+            rounds[-1]["strategy"] = rewritten.rewrite_strategy
+            rounds[-1]["rationale"] = rewritten.rationale
+        return {
+            "question": rewritten.rewritten_query,
+            # 清空工具调用状态，强制重新选工具/抽参
+            "tool_name": None,
+            "spec": None,
+            "args": None,
+            "results": None,
+            "retry_metadata": rounds,
+            # 进入新一轮后重置人工裁决标记，保证下一轮 human_gate 仍可挂起
+            "human_accepted": False,
+        }
+
+    def finalize(state: AgentState) -> dict:
+        """收尾：把历史 overall 最高轮的答案写回 answer_dict，附 confidence 与
+        retry_metadata（结构与库级链路 _answer_with_retry_loop 输出一致，
+        使 SSE retry_* 事件与非流式响应字段无需改动）。
+
+        forced_exit 判定：未达阈值且轮数已用尽、且非人工采纳结束。
+        """
+        answer = dict(state.get("best_answer_dict") or state.get("answer_dict") or {})
+        rounds = state.get("retry_metadata") or []
+        conf = state.get("confidence") or {}
+        passed = float(conf.get("overall", 0.0)) > float(state.get("confidence_threshold", 0.8))
+        exhausted = int(state.get("attempt", 1)) > int(state.get("max_retries", 2))
+        forced_exit = (not passed) and exhausted and not state.get("human_accepted", False)
+        final_conf = state.get("best_confidence") or conf
+        answer["confidence"] = final_conf
+        answer["retry_metadata"] = {
+            "rounds": rounds,
+            "forced_exit": forced_exit,
+            "total_attempts": len(rounds),
+            "final_confidence": final_conf,
+        }
+        if forced_exit:
+            print(f"[重试循环] 已达最大重试次数 {state.get('max_retries', 2)}，采纳历史最优答案")
+        return {"answer_dict": answer, "forced_exit": forced_exit}
+
+    return (select_tool, load_schema, execute_tool, generate,
+            evaluate_answer, human_gate, rewrite_query_node, finalize)
 
 
-def build_agent_graph(processor, model: str = "qwen-plus") -> CompiledStateGraph:
-    """构建 LangGraph StateGraph：select_tool -> load_schema -> execute_tool -> generate -> END。
+# ── 条件边路由：线性主链之外的回环决策 ──
 
-    单步线性流转，不接 checkpointer（暂不做状态持久化）。
-    节点为普通函数，内部调用 processor 既有链路，不依赖 BaseChatModel。
+
+def _route_after_generate(state: AgentState) -> str:
+    """generate 之后：启用重试回环则进入 evaluate，否则直出 END（行为同四节点线性图）。"""
+    return "evaluate" if state.get("enable_retry") else END
+
+
+def _route_after_evaluate(state: AgentState) -> str:
+    """evaluate 之后：达标或轮数用尽 -> finalize；开启人工裁决 -> human_gate；
+    否则 -> rewrite_query 改写后回到 select_tool 重试。"""
+    conf = state.get("confidence") or {}
+    passed = float(conf.get("overall", 0.0)) > float(state.get("confidence_threshold", 0.8))
+    exhausted = int(state.get("attempt", 1)) > int(state.get("max_retries", 2))
+    if passed:
+        print(f"[重试循环] 置信度 {conf.get('overall', 0.0):.2f} > 阈值 "
+              f"{state.get('confidence_threshold', 0.8)}，停止重试")
+        return "finalize"
+    if exhausted:
+        return "finalize"
+    if state.get("human_review"):
+        return "human_gate"
+    return "rewrite_query"
+
+
+def _route_after_human_gate(state: AgentState) -> str:
+    """human_gate 之后：人工采纳 -> finalize；否则 -> rewrite_query 继续重试。"""
+    return "finalize" if state.get("human_accepted") else "rewrite_query"
+
+
+# ── 共享 checkpointer：断点续跑与人机 interrupt 的状态底座 ──
+# ToolAgent 每次请求重新构建图，但 checkpointer 为模块级单例，
+# checkpoint 按 thread_id（会话 session_id）索引，跨请求/跨图实例存活。
+# 默认 SqliteSaver 落盘 data/checkpoints.sqlite，进程重启后断点仍可恢复；
+# 通过环境变量 CHECKPOINTER_BACKEND=memory 可回退到进程内 InMemorySaver（单元测试用）。
+_SHARED_CHECKPOINTER = None
+
+
+def get_shared_checkpointer():
+    """懒构造模块级共享 checkpointer（默认 SqliteSaver 持久化）。
+
+    serde 启用 pickle_fallback：AgentState 中的 RagToolSpec 是 dataclass 且持有
+    函数句柄（handler），默认 msgpack serde 无法序列化，pickle 兜底可完整往返。
+    SqliteSaver 把 checkpoint 落盘到 data/checkpoints.sqlite，进程重启后
+    human_gate 挂起的会话仍可用 resume_decision 断点续跑；单 api 实例足够，
+    多实例部署时升级 PostgresSaver 只需替换此处构造。
     """
-    select_tool, load_schema, execute_tool, generate = _make_nodes(processor, model)
+    global _SHARED_CHECKPOINTER
+    if _SHARED_CHECKPOINTER is None:
+        import os
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        backend = os.getenv("CHECKPOINTER_BACKEND", "sqlite")
+        if backend == "memory":
+            # 进程内 saver：不落盘，单元测试/调试用
+            from langgraph.checkpoint.memory import MemorySaver
+            _SHARED_CHECKPOINTER = MemorySaver(
+                serde=JsonPlusSerializer(pickle_fallback=True))
+        else:
+            # SQLite 持久化 saver：check_same_thread=False 允许多线程共享连接
+            # （FastAPI 工作线程与图执行线程不同），WAL 由 SqliteSaver 内部处理
+            import sqlite3
+            from pathlib import Path
+            from langgraph.checkpoint.sqlite import SqliteSaver
+
+            db_path = Path(__file__).resolve().parent.parent / "data" / "checkpoints.sqlite"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path), check_same_thread=False)
+            _SHARED_CHECKPOINTER = SqliteSaver(
+                conn, serde=JsonPlusSerializer(pickle_fallback=True))
+    return _SHARED_CHECKPOINTER
+
+
+def build_agent_graph(processor, model: str = "qwen-plus",
+                      checkpointer=None) -> CompiledStateGraph:
+    """构建 LangGraph StateGraph。
+
+    主链（线性）：select_tool -> load_schema -> execute_tool -> generate。
+    重试回环（条件边，enable_retry 时激活）：
+        generate -> evaluate -> (达标/轮数用尽) -> finalize -> END
+                             -> (human_review)  -> human_gate -> (accept) -> finalize
+                                                              -> (retry)  -> rewrite_query
+                             -> rewrite_query -> select_tool（改写后重试）
+    checkpointer 非 None 时编译进图，每个超步自动落 checkpoint，支持
+    interrupt 挂起与 Command(resume=...) 断点续跑。
+    """
+    (select_tool, load_schema, execute_tool, generate,
+     evaluate_answer, human_gate, rewrite_query_node, finalize) = _make_nodes(processor, model)
 
     graph = StateGraph(AgentState)
     graph.add_node("select_tool", select_tool)
     graph.add_node("load_schema", load_schema)
     graph.add_node("execute_tool", execute_tool)
     graph.add_node("generate", generate)
+    graph.add_node("evaluate", evaluate_answer)
+    graph.add_node("human_gate", human_gate)
+    graph.add_node("rewrite_query", rewrite_query_node)
+    graph.add_node("finalize", finalize)
 
-    # 线性边：意图识别 -> 动态加载 -> 执行+清理 -> 生成 -> 结束
+    # 线性边：意图识别 -> 动态加载 -> 执行+清理 -> 生成
     graph.set_entry_point("select_tool")
     graph.add_edge("select_tool", "load_schema")
     graph.add_edge("load_schema", "execute_tool")
     graph.add_edge("execute_tool", "generate")
-    graph.add_edge("generate", END)
 
-    return graph.compile()
+    # 条件边：置信度校验与重试回环收进图内（enable_retry=False 时 generate 直出 END）
+    graph.add_conditional_edges("generate", _route_after_generate,
+                                {"evaluate": "evaluate", END: END})
+    graph.add_conditional_edges("evaluate", _route_after_evaluate,
+                                {"finalize": "finalize", "human_gate": "human_gate",
+                                 "rewrite_query": "rewrite_query"})
+    graph.add_conditional_edges("human_gate", _route_after_human_gate,
+                                {"finalize": "finalize", "rewrite_query": "rewrite_query"})
+    graph.add_edge("rewrite_query", "select_tool")
+    graph.add_edge("finalize", END)
+
+    return graph.compile(checkpointer=checkpointer)
 
 
 # ── 对外入口：保持与 pipeline.answer_with_tools 的调用契约一致 ──
@@ -355,31 +611,79 @@ class ToolAgent:
         answer_dict, contexts = agent.answer(question, kind)
     """
 
-    def __init__(self, processor, model: str = "qwen-plus"):
+    def __init__(self, processor, model: str = "qwen-plus", checkpointer=None):
         self.processor = processor
         self.model = model
-        self.graph = build_agent_graph(processor, model=model)
+        # 默认挂模块级共享 checkpointer：支持断点续跑与人机 interrupt；
+        # 图实例虽随请求重建，checkpoint 按 thread_id 跨实例存活
+        self.checkpointer = checkpointer if checkpointer is not None else get_shared_checkpointer()
+        self.graph = build_agent_graph(processor, model=model, checkpointer=self.checkpointer)
 
     def answer(self, question: str, kind: str = "string",
-               history: list[dict] | None = None) -> tuple[dict, list[str]]:
-        """三步走主流程（由 LangGraph 图驱动）：意图识别 -> 动态加载并执行 -> 清理后生成答案。
+               history: list[dict] | None = None,
+               session_id: str | None = None,
+               resume: str | None = None,
+               retry_config: dict | None = None) -> tuple[dict, list[str]]:
+        """主流程（由 LangGraph 图驱动）：意图识别 -> 动态加载并执行 -> 清理后生成答案，
+        启用重试回环时经 evaluate/rewrite 条件边循环，finalize 收尾输出最佳答案。
 
         history 为前序多轮问答记录，不为空时在 generate 节点拼入多轮上下文，
         使本轮能感知上一轮交互。返回 (answer_dict, contexts)，与原签名一致。
+
+        session_id：作为 checkpointer 的 thread_id，同一会话的 checkpoint 按此索引；
+        resume：人机 interrupt 后的人工裁决（"accept"/"retry"），非 None 时忽略
+        question，以 Command(resume=...) 从断点恢复执行；
+        retry_config：重试回环配置（enable/max_retries/threshold/eval_model/
+        rewrite_model/human_review），由调用方从在线配置读取后注入。
         """
-        initial_state: AgentState = {
-            "question": question,
-            "kind": kind,
-            "history": history,
-            "tool_name": None,
-            "spec": None,
-            "args": None,
-            "results": None,
-            "answer_dict": None,
-            "tool_trace": [],
-            "error": None,
-        }
-        final_state = self.graph.invoke(initial_state)
+        config = {"configurable": {"thread_id": session_id or "default"}}
+
+        if resume is not None:
+            # 断点续跑：从 checkpoint 恢复，human_gate 节点的 interrupt 返回裁决值
+            final_state = self.graph.invoke(Command(resume=resume), config=config)
+        else:
+            retry_cfg = retry_config or {}
+            initial_state: AgentState = {
+                "question": question,
+                "kind": kind,
+                "history": history,
+                "tool_name": None,
+                "spec": None,
+                "args": None,
+                "results": None,
+                "answer_dict": None,
+                "tool_trace": [],
+                "error": None,
+                # 重试回环初始状态
+                "original_question": question,
+                "enable_retry": bool(retry_cfg.get("enable", False)),
+                "max_retries": int(retry_cfg.get("max_retries", 2)),
+                "confidence_threshold": float(retry_cfg.get("threshold", 0.8)),
+                "retry_eval_model": retry_cfg.get("eval_model", "qwen-plus"),
+                "retry_rewrite_model": retry_cfg.get("rewrite_model", "qwen-plus"),
+                "human_review": bool(retry_cfg.get("human_review", False)),
+                "human_accepted": False,
+                "attempt": 0,
+                "confidence": None,
+                "retry_metadata": [],
+                "best_answer_dict": None,
+                "best_confidence": None,
+                "best_overall": -1.0,
+                "forced_exit": False,
+            }
+            final_state = self.graph.invoke(initial_state, config=config)
+
+        # 人机 interrupt 挂起：invoke 提前返回且带 __interrupt__，
+        # 上游据此向客户端推送 interrupt 事件，等待携带裁决的 resume 请求
+        interruptions = final_state.get("__interrupt__")
+        if interruptions:
+            payload = interruptions[0].value
+            return {
+                "interrupted": True,
+                "interrupt": payload if isinstance(payload, dict) else {"value": payload},
+                "final_answer": "",
+            }, []
+
         answer_dict = final_state.get("answer_dict") or {}
         results = final_state.get("results") or []
         contexts = [r["text"] for r in results]

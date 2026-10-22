@@ -82,6 +82,10 @@ class RunConfig:
     confidence_threshold: float = 0.8
     retry_eval_model: str = "qwen-plus"
     retry_rewrite_model: str = "qwen-plus"
+    # top-K 自适应阶梯：第 N 次重试时使用的 (llm_reranking_sample_size, top_n_retrieval)
+    # 例如 [(30,10), (50,15), (80,20)] 表示初始 30/10、第一次重试 50/15、第二次 80/20
+    # None 表示不启用（向下兼容，重试时 top-K 保持初始值不变）
+    adaptive_topk_ladder: list = None
     # Context Engineering A/B 实验开关（默认全 False，保证 base/pdr/max 既有行为不变）
     # 五层分离：SystemPrompt/ToolDefinition/ProjectContext/ConversationHistory/DynamicAttachments
     enable_context_layers: bool = False
@@ -491,8 +495,29 @@ class Pipeline:
             t_round = time.time()
             print(f"[重试循环] 第 {attempt+1}/{max_retries+1} 轮，查询: {current_query}")
 
+            # top-K 自适应：按重试轮次从 ladder 取 (sample_size, top_n)，超出则封顶最后一档
+            # 用 dataclasses.replace 临时构造新 RunConfig，避免污染 self.run_config
+            # 注意：检索完成后立即还原，防止跨问题/跨轮次污染
+            ladder = self.run_config.adaptive_topk_ladder
+            _orig_config = None
+            if ladder:
+                from dataclasses import replace as _dc_replace
+                sample_size, top_n = ladder[min(attempt, len(ladder) - 1)]
+                _orig_config = self.run_config
+                self.run_config = _dc_replace(
+                    _orig_config,
+                    llm_reranking_sample_size=sample_size,
+                    top_n_retrieval=top_n,
+                )
+                print(f"[top-K 自适应] 第 {attempt+1} 轮：sample_size={sample_size}, top_n={top_n}")
+
             # 1. retrieve
-            contexts, _pages = self._retrieve_contexts(current_query)
+            try:
+                contexts, _pages = self._retrieve_contexts(current_query)
+            finally:
+                # 检索结束（无论成败）立即还原 run_config
+                if _orig_config is not None:
+                    self.run_config = _orig_config
 
             # 2. generate
             answer_dict = self._generate_answer(current_query, contexts, kind)
@@ -558,7 +583,9 @@ class Pipeline:
         return best_answer_dict, best_contexts
 
     def answer_with_tools(self, question: str, kind: str = "string",
-                           history: list[dict] | None = None) -> dict:
+                           history: list[dict] | None = None,
+                           session_id: str | None = None,
+                           resume: str | None = None) -> dict:
         """工具按需加载 Agent 路径（参考 deer-flow Skills 渐进式披露三步走）。
 
         Step1 意图识别：模型仅根据工具菜单（名称+简要描述）选工具，此时不加载详细参数；
@@ -567,25 +594,51 @@ class Pipeline:
         复用 _new_single_question_processor，与 MinerU 分块库和 AGICTO 调用保持兼容。
         （本方法为问答唯一服务链路；answer_with_contexts 保留为评估脚本与库级底层接口。）
         history 透传给 ToolAgent.answer，在 generate 节点拼入多轮上下文。
+
+        置信度校验与重试已收进 StateGraph 图内（条件边回环）：retry_loop.enable 开启时
+        generate 后经 evaluate/rewrite_query 条件边循环，finalize 输出历史最优答案。
+        session_id 作为 checkpointer 的 thread_id（断点续跑与人机 interrupt 的状态索引）；
+        resume 非 None 时携带人工裁决（accept/retry）从 interrupt 断点恢复执行。
         """
         # 延迟导入，避免 src -> app 的加载期依赖
         from app.agent import ToolAgent
+        from app.config import get_config
         processor = self._new_single_question_processor()
         agent = ToolAgent(processor=processor, model=self.run_config.answering_model)
-        answer_dict, _contexts = agent.answer(question, kind, history=history)
+        # 重试回环配置读取在线配置（config.json retry_loop 段，支持热重载），
+        # 与库级链路 RunConfig.enable_retry_loop（评测脚本用）互不干扰
+        rl = get_config().retry_loop
+        retry_config = {
+            "enable": rl.enable,
+            "max_retries": rl.max_retries,
+            "threshold": rl.threshold,
+            "eval_model": rl.eval_model,
+            "rewrite_model": rl.rewrite_model,
+            "human_review": rl.human_review,
+        }
+        answer_dict, _contexts = agent.answer(
+            question, kind, history=history,
+            session_id=session_id, resume=resume, retry_config=retry_config,
+        )
         return answer_dict
 
     def answer_single_question(self, question: str, kind: str = "string",
-                               history: list[dict] | None = None):
+                               history: list[dict] | None = None,
+                               session_id: str | None = None,
+                               resume: str | None = None):
         """
         单条问题即时推理，返回结构化答案（dict）。
         服务链路唯一入口：始终走工具按需加载 Agent 图（answer_with_tools）。
         kind: 支持 'string'、'number'、'boolean'、'names' 等
         history: 前序多轮问答记录（list[dict]，每项含 question/final_answer 字段），
                 不为空时拼入 LLM 的 user 消息，使本轮能感知上一轮交互。
+        session_id/resume: 透传给 answer_with_tools，用于图内 checkpointer 断点续跑
+                与人机 interrupt 恢复。
         """
         t0 = time.time()
-        answer_dict = self.answer_with_tools(question, kind=kind, history=history)
+        answer_dict = self.answer_with_tools(
+            question, kind=kind, history=history, session_id=session_id, resume=resume
+        )
         t1 = time.time()
         print(f"[计时] answer_single_question 总耗时: {t1-t0:.2f} 秒")
         return answer_dict
@@ -618,7 +671,13 @@ max_config = RunConfig(
     submission_file=True,
     pipeline_details="Custom pdf parsing + vDB + Router + Parent Document Retrieval + reranking + SO CoT; llm = qwen-plus",
     answering_model="qwen-plus",
-    config_suffix="_kimi_k2_5"
+    config_suffix="_kimi_k2_5",
+    # top-K 自适应阶梯：30 题实测（data/eval/compare_ladder_only_report.json）未观察到
+    # 显著增益（Before on 臂 7.4% vs ladder-only 25.9%，5 题回归均为 llm_reranking
+    # 采样噪声——attempt=0 配置与 Before 一致但 contexts 已不同），默认关闭。
+    # 保留 RunConfig.adaptive_topk_ladder 字段与 _answer_with_retry_loop 注入逻辑，
+    # 供未来在更大评测集上重测。
+    adaptive_topk_ladder=None,
 )
 
 # ==================== A/B Test 实验配置 ====================

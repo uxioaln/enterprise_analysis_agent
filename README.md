@@ -26,24 +26,40 @@ flowchart TD
         C --> D["FAISS 向量索引 + BM25 关键词索引"]
     end
 
-    CHAT["POST /chat<br/>读取会话历史，L2 历史压缩（开关，默认关）"]
+    CHAT["POST /chat<br/>读取会话历史，L2 LLM 增量摘要（开关，评测场景开启）"]
 
-    subgraph LG["LangGraph StateGraph：/chat 服务链路（4 节点线性，无回环）"]
+    subgraph LG["LangGraph StateGraph：/chat 服务链路（置信度校验与重试内置于图内条件边，接 checkpointer）"]
         F["select_tool<br/>意图识别：仅见工具菜单"]
         G["load_schema<br/>按需加载命中工具完整 Schema"]
         H["execute_tool<br/>执行检索（默认单路向量，可开关混合检索 + LLM 重排）<br/>Schema 用后即清"]
         I["generate<br/>L1 工具结果裁剪（开关）<br/>结构化生成 + 页码校验"]
+        J["evaluate<br/>三维置信度评估<br/>retrieval / faithfulness / completeness<br/>加权 overall（失败降级启发式），保留历史最优"]
+        K["rewrite_query<br/>基于 critique 改写查询<br/>expand / refine / decompose / rephrase<br/>相似度过高强制追加限定词"]
+        L["finalize<br/>采纳历史最优答案<br/>附 confidence + retry_metadata"]
+        M{"human_gate<br/>人机 interrupt<br/>（human_review 开关，默认关）"}
         F --> G --> H --> I
+        I -- "retry_loop.enable=false（默认）" --> OUT
+        I -- "retry_loop.enable=true" --> J
+        J -- "overall 大于阈值 0.8" --> L
+        J -- "未达标且重试次数未用尽" --> K
+        J -- "未达标且开启人工裁决" --> M
+        M -- "accept" --> L
+        M -- "retry" --> K
+        J -- "已达最大重试次数（forced_exit）" --> L
+        K --> F
+        L --> OUT
     end
 
-    CHAT --> F
-    I --> OUT["输出：结构化答案 + 页码引用"]
+    CP[("共享 SqliteSaver checkpointer<br/>thread_id = session_id，每超步落 checkpoint（data/checkpoints.sqlite）<br/>interrupt 挂起后携带 resume_decision 断点续跑，进程重启后断点仍可恢复<br/>CHECKPOINTER_BACKEND=memory 可回退 InMemorySaver（调试用）")] -.-> LG
 
-    subgraph RT["置信度校验与自动重试循环：Pipeline 层（retry_loop.enable 开关，默认关闭）"]
+    CHAT --> F
+    OUT["输出：结构化答案 + 页码引用（重试开启时附 confidence + retry_metadata）"]
+
+    subgraph RT["库级链路重试循环：Pipeline 层 _answer_with_retry_loop（仅评测脚本使用）"]
         R0["retrieve 检索"] --> R1["generate 生成"]
-        R1 --> R2{"evaluate：三维置信度评估<br/>retrieval / faithfulness / completeness<br/>加权 overall（失败时降级启发式评分）"}
-        R2 -- "overall 大于阈值 0.8" --> R3["输出：采纳历史最优答案<br/>附 confidence + retry_metadata"]
-        R2 -- "未达标且重试次数未用尽" --> R4["rewrite_query：基于 critique 改写查询<br/>expand / refine / decompose / rephrase<br/>与当前查询相似度过高时强制追加限定词"]
+        R1 --> R2{"evaluate：三维置信度评估"}
+        R2 -- "overall 大于阈值 0.8" --> R3["输出：采纳历史最优答案"]
+        R2 -- "未达标且重试次数未用尽" --> R4["rewrite_query：改写查询重试"]
         R4 --> R0
         R2 -- "已达最大重试次数（forced_exit）" --> R3
     end
@@ -52,7 +68,7 @@ flowchart TD
     D -. "索引共享（volume 挂载）" .-> H
 ```
 
-图中 StateGraph 的 4 个节点与 [app/agent.py](app/agent.py) 一一对应，线性流转、无回环。置信度校验与重试不在 LangGraph 图内，而是 Pipeline 层的 `_answer_with_retry_loop`：每轮 retrieve → generate 后做三维置信度评估，`overall` 超过阈值 0.8 即停止；未达标则基于评估反思（critique）改写查询重试，全程保留置信度最高的一轮，超过最大重试次数（默认 2）强制退出并标记 `forced_exit`。该循环挂在库级链路 `answer_with_contexts` 上，由 `retry_loop.enable` 开关控制（默认关闭）；`/chat` 服务链路当前固定走 Agent 图，不经过重试循环。离线链路由 Celery + Redis 异步执行：上传接口立即返回 `task_id`，解析与入库进度可查询。Redis 同时承担 embedding 缓存、API 限流和 Celery broker 三个角色。
+图中 StateGraph 的节点与 [app/agent.py](app/agent.py) 一一对应：主链 `select_tool → load_schema → execute_tool → generate` 线性流转；置信度校验与自动重试已用条件边收进图内——`retry_loop.enable` 开启时，`generate` 后进入 `evaluate` 做三维置信度评估，`overall` 超过阈值 0.8 即停止；未达标则经 `rewrite_query` 基于评估反思（critique）改写查询并回到 `select_tool` 重跑，全程保留置信度最高的一轮，由 `finalize` 收尾输出；超过最大重试次数（默认 2）强制退出并标记 `forced_exit`。`retry_loop.human_review` 开启时，低置信度且轮数未用尽会先经 `human_gate` 节点 `interrupt` 挂起，等待人工裁决（`accept` 采纳当前最优答案 / `retry` 继续改写重试）。图编译挂共享 SqliteSaver checkpointer（落盘 `data/checkpoints.sqlite`）：每个超步自动落 checkpoint，`thread_id` 取 `session_id`，挂起后客户端携带 `resume_decision` 重新请求 `/chat` 即可断点续跑，进程重启后断点仍可恢复；环境变量 `CHECKPOINTER_BACKEND=memory` 可回退进程内 InMemorySaver（调试用）。库级链路 `answer_with_contexts` 的 `_answer_with_retry_loop` 保留给评测脚本（batch_generate / mini_bench）使用，与服务链路互不干扰。离线链路由 Celery + Redis 异步执行：上传接口立即返回 `task_id`，解析与入库进度可查询。Redis 同时承担 embedding 缓存、API 限流和 Celery broker 三个角色。
 
 ## 快速开始
 
@@ -128,20 +144,20 @@ curl -X POST "http://localhost:8000/chat?stream=false" \
 ### 2. 两级上下文压缩
 
 - **问题**：30+ 轮长程对话下，工具结果全文与全部历史拼接导致 Token 爆炸、信息稀释。
-- **做法**：L1 按问题关键词对检索片段逐句打分，保留命中句及其上下文（上限 800 字，纯规则实现、不调 LLM），原文落盘备审计；L2 超过 5 轮后将早期对话合并为结构化摘要，仅保留最近 5 轮原文。
-- **收益**：单次请求 Token 8200 → 4100（口径见下表）。
+- **做法**：L1 按问题关键词对检索片段逐句打分（命中关键词每词 +1 分、年份每年 +2 分、数字句 +1 分、含公司名句强制入选），保留命中句及上下文窗口（上限 800 字，纯规则实现、不调 LLM），完整原文落盘备审计；L2 默认启用 LLM 增量摘要——每轮把「已持久化滚动摘要 + 新增轮次」交给 LLM 融合为更新后摘要，状态（summary + covered_rounds）持久化在 `sessions.metadata`，稳态每轮最多 1 次短调用，LLM 失败自动降级到规则版 `L2HistoryCompressor` 或沿用旧摘要，超过 `l2_max_rounds`（默认 4）后早期轮次折叠为一条摘要、仅保留最近 N 轮原文；配套 Mem0 式会话事实表（`session_facts`：ADD/UPDATE/DELETE/NOOP 四操作、版本化更新、异步抽取），跨越早期对话的关键数字通过 facts 注入而非历史全量保留，防止长程数字漂移。
+- **收益**：30 轮长程对话 + 10 次数字一致性探针验证（产物见 [data/eval/session_facts_stability_l2_30r.md](data/eval/session_facts_stability_l2_30r.md)）：L2 摘要第 6 轮首次触发并滚动增长覆盖 1 → 35 轮（第 12 轮达 600 字上限后稳定滚动，LLM 增量更新而非重算），会话事实从 3 条累积至 46 条且多次 UPDATE（第 5/22/35/40 轮共改 17 条），数字探针 10/10 全部命中（关键数字 61522204989.35 跨越 37 轮零漂移），Token 累计节省 8.58%（24320 / 283366）、末轮节省 6.59%（612 / 9292），40 次 HTTP 调用 0 失败、平均 69.2 秒/轮。
 
 ### 3. 三维置信度验证 + 自动重试
 
 - **问题**：检索质量差时强行生成，幻觉风险高，用户也无法判断答案可信度。
-- **做法**：每轮生成后由评估模型从检索质量、忠实度、完整度三个维度打分并加权为 overall，低于阈值自动改写查询重试，全程保留历史最优答案。
+- **做法**：评估、改写、裁决均为 StateGraph 图内节点与条件边（`/chat` 服务链路与库级评测链路行为统一）。每轮生成后由评估模型从检索质量、忠实度、完整度三个维度打分并加权为 overall，低于阈值自动改写查询重试，全程保留历史最优答案；`retry_loop.human_review` 开启时低置信度先 `interrupt` 挂起等人工裁决（SSE 推送 `interrupt` 事件，客户端携带 `resume_decision=accept/retry` 重新请求即断点续跑），图状态由共享 checkpointer 按 `session_id` 持久化。
 - **收益**：幻觉率 18% → 7%（口径见下表），且每个答案自带可解释的置信度字段。
 
 ## 评测结果
 
 | 指标 | 基线 | 本方案 | 相对变化 |
 |---|---|---|---|
-| 单次请求 Token（30+ 轮长程对话） | 8200 | 4100 | -50% |
+| 累计 Token（30 轮长程对话） | 283366 | 259046 | -8.58% |
 | Top-5 召回率 | 待补充 | 86.7% | — |
 | 幻觉率 | 18% | 7% | -11 pp |
 
@@ -156,7 +172,18 @@ curl -X POST "http://localhost:8000/chat?stream=false" \
 | 平均每题 input_tokens（服务端） | 4914.6 | 4400.5 | -10.5% | — | — |
 | 平均每题 final_prompt_tokens（本地估算） | 3613.4 | 3288.0 | -9.0% | — | — |
 
-注意：30 题、3 轮均值场景下 L1/L2 压缩的四项 RAGAS 指标变化均不显著（95% CI 含 0），faithfulness 与 context_recall 反而小幅上升；主表 -50% 的 Token 收益来自 30+ 轮长程对话场景，两者口径不同，不可直接比较。异常数据（低分题、指标退化题、误拒答题）明细见报告的"异常数据明细"章节，供逐题分析用。
+注意：30 题、3 轮均值场景下 L1/L2 压缩的四项 RAGAS 指标变化均不显著（95% CI 含 0），faithfulness 与 context_recall 反而小幅上升；主表 -8.58% 的 Token 节省率来自 30 轮长程对话累计口径（基线 = 历史全量 + 当前问题，本方案 = L2 摘要替代早期历史 + facts 注入），与 RAGAS 回归的"每题独立会话、单次请求"口径不同，不可直接比较。异常数据（低分题、指标退化题、误拒答题）明细见报告的"异常数据明细"章节，供逐题分析用。
+
+**30 轮长程对话验证（产物见 [data/eval/session_facts_stability_l2_30r.md](data/eval/session_facts_stability_l2_30r.md)）**：同一真实会话连续提问 30 轮 + 10 次数字一致性探针（每隔 3 轮重述早期问题，核对答案关键数字是否漂移），L2 LLM 增量摘要与会话事实（session_facts）均开启，40 次 HTTP 调用全部成功、0 超时：
+
+- **L2 增量摘要真实触发并滚动增长**：第 6 轮首次落摘要，随对话推进覆盖轮数 1 → 35 轮，摘要长度 53 → 600 字（在第 12 轮达到 600 字上限后稳定滚动，LLM 增量更新而非重算），验证了"早期历史合并为摘要、仅保留最近原文"的设计在真实服务链路生效。
+- **会话事实持续累积与演变**：active 事实从第 1 轮的 3 条增长至末轮 46 条，且多次观测到 UPDATE 操作（如第 5 轮 改 2 条、第 22 轮 改 3 条、第 35 轮 改 7 条、第 40 轮 改 5 条），即用户追问引发事实修正时走版本化更新而非重复新增。
+- **数字一致性探针 10/10 全部命中**：第 3 轮答案中的关键数字（现金流量净额 61522204989.35）在第 4/8/12/16/20/24/28/32/36/40 轮被重述提问时仍原样答出，跨越 37 轮长程对话后关键数字零漂移——这是 facts 注入防止长程数字漂移的直接证据。
+- **Token 节省（长程场景核心收益）**：基线 = 固定基础开销（system + 检索 + 推理框架，5066 token）+ 历史全量 token + 当前问题 token（不做 L2 压缩、不注入 facts 的朴素 RAG 口径）；真实 = 服务端 done 事件返回的 `prompt_tokens`（含 L2 摘要替代早期历史 + facts 注入）。30 数据轮 + 10 探针轮共 40 次调用：
+  - 累计节省 **24320 token / 283366 基线**（节省率 **8.58%**）
+  - 末轮节省 **612 token / 9292 基线**（节省率 6.59%）
+  - 节省率随轮数增长趋势：早期 5-10%（L2 摘要尚未落库前），中后期稳定 6-8%（L2 滚动后摘要长度抵消部分历史全量收益，但持续正向）。
+- **稳定性**：本轮 40 次调用 0 失败、平均 69.2 秒/轮（min 50.6 / max 82.3）、总耗时 46.1 分钟。注：前期在模型供应商波动时段的试跑曾出现 24/40 超时，重跑后 0 超时，上游稳定性对本类长程验证影响显著。
 
 **口径说明**：
 
@@ -170,7 +197,9 @@ curl -X POST "http://localhost:8000/chat?stream=false" \
 ```text
 enterprise_rag/
 ├── app/                          # FastAPI 服务层
-│   ├── agent.py                  # LangGraph StateGraph：select→load→execute→generate
+│   ├── agent.py                  # LangGraph StateGraph：select→load→execute→generate 主链
+│   │                             #   + evaluate/rewrite_query/finalize 重试回环（条件边）
+│   │                             #   + human_gate 人机 interrupt，挂共享 checkpointer
 │   ├── api.py                    # /upload /chat /history /tasks /health
 │   ├── tasks.py                  # Celery 异步任务：MinerU 解析与向量化入库
 │   ├── services.py               # Pipeline 生命周期管理
@@ -179,7 +208,7 @@ enterprise_rag/
 │   ├── config.py                 # 配置热重载
 │   └── main.py / schemas.py / middleware.py / celery_app.py
 ├── src/                          # RAG 核心链路
-│   ├── pipeline.py               # 问答主链路 + 置信度重试循环
+│   ├── pipeline.py               # 问答主链路 + 库级置信度重试循环（评测脚本用）
 │   ├── retrieval.py              # FAISS + BM25 混合检索
 │   ├── reranking.py              # LLM 重排
 │   ├── context_compression.py    # L1 工具结果裁剪 + L2 历史压缩
@@ -199,11 +228,11 @@ enterprise_rag/
 1. **评测集规模小**：自建评测集 30 条，统计意义有限（配对差值 95% CI 较宽），未覆盖全部金融文档类型与问法分布。
 2. **短答案 faithfulness 偏低**：纯数字/人名类短答案（如"王传福""21.6%"）在 RAGAS faithfulness 中被判 0 分（claim 无法从上下文逐字验证），属评测口径限制而非真实幻觉；待通过 prompt 层引导 LLM 输出引用型陈述句改善。
 3. **检索误拒答**：部分题（如茅台国内外营收分项）的答案在年报中存在但未被检索命中，导致系统误判"未披露"；待通过表格感知分块与检索 top-K 自适应改善。
-4. **L2 压缩未在评测中触发**：RAGAS 回归每题独立会话（1 轮），L2 历史压缩（max_rounds=5）从不激活；评测仅覆盖 L1 工具结果裁剪的效果。
+4. **L2 压缩未在 RAGAS 回归中触发**：RAGAS 回归每题独立会话（1 轮），L2 历史压缩（max_rounds=5）从不激活；该评测仅覆盖 L1 工具结果裁剪的效果。L2 增量摘要与会话事实已由 30 轮长程验证脚本单独覆盖（见上文"30 轮长程对话验证"），但该验证仅单会话、单一问题序列，统计代表性有限，且长程场景对上游模型稳定性敏感。
 5. **未做线上流量验证**：全部指标来自离线评测，真实并发下的表现（吞吐、延迟分布）未测量。
 6. **仅支持 PDF 输入**：Word / HTML / 扫描件等其他格式未适配。
 7. **单一模型供应商**：embedding / LLM / 重排均依赖 AGICTO 平台，未做多 provider 故障切换。
-8. **图状态不持久化**：LangGraph 图未接 checkpointer，长程任务的断点续跑尚不支持。
+8. **checkpointer 仅单实例持久化**：图状态用共享 SqliteSaver 落盘 `data/checkpoints.sqlite`，进程重启后断点可恢复，但单 SQLite 文件无法跨进程/跨机共享；多实例部署需替换 PostgresSaver 获得跨进程断点续跑。
 
 ## 许可与引用
 

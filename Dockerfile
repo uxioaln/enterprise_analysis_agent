@@ -62,10 +62,17 @@ COPY requirements.txt ./
 # 先安装 uv（Rust 实现的 pip 替代品，依赖解析速度快 10-50 倍）
 RUN pip install uv -i ${PIP_INDEX_URL} --trusted-host mirrors.aliyun.com
 # 使用 uv 安装依赖（--system 装到系统 Python，uv 默认优先预编译 wheel）
+
+RUN UV_PROGRESS_BAR=on uv pip install --system \
+    -r requirements.txt \
+    --index-url ${PIP_INDEX_URL} \
+    --extra-index-url ${PIP_EXTRA_INDEX_URL}
+    
 RUN uv pip install --system \
     -r requirements.txt \
     --index-url ${PIP_INDEX_URL} \
     --extra-index-url ${PIP_EXTRA_INDEX_URL}
+
 
 # 拷贝项目源码（data/、tests/、.git 等已在 .dockerignore 中排除）
 COPY app/ ./app/

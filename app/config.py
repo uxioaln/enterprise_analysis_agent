@@ -86,36 +86,58 @@ class RateLimitConfig:
 
 @dataclass(frozen=True, slots=True)
 class RetryLoopConfig:
-    """低置信度自动查询改写重试配置。
+    """低置信度自动查询改写重试配置（StateGraph 图内条件边回环）。
 
-    enable：是否启用重试循环；
+    enable：是否启用重试回环（图内 generate -> evaluate -> rewrite_query 条件边）；
     max_retries：最大重试次数（不含首轮，默认 2 即最多 3 轮）；
     threshold：综合置信度阈值，低于此值触发改写重试（0-1）；
     eval_model：评估器使用的模型名；
-    rewrite_model：改写器使用的模型名。
+    rewrite_model：改写器使用的模型名；
+    human_review：低置信度且重试次数未用尽时是否 interrupt 挂起等待人工裁决
+        （accept=采纳当前最佳答案结束，retry=继续改写重试）；依赖 checkpointer
+        断点续跑，客户端需在下一轮 /chat 请求携带 resume_decision。
     """
     enable: bool = False
     max_retries: int = 2
     threshold: float = 0.8
     eval_model: str = "qwen3.8-max"
     rewrite_model: str = "qwen3.8-max"
+    human_review: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class ContextCompressionConfig:
-    """两级上下文压缩开关配置（纯规则实现，不产生额外 LLM 调用）。
+    """两级上下文压缩开关配置。
 
     enable_l1：L1 工具结果裁剪开关——检索段落替换为"前200字摘要+文档ID+回读路径"，
               完整原文落盘，供 A/B 对比接入前后效果；
     l1_store_dir：L1 完整原文落盘目录（Docker 部署时建议挂载卷持久化）；
     enable_l2：L2 历史对话压缩开关——超过 l2_max_rounds 轮时早期轮合并为一条摘要；
     l2_max_rounds：保留完整记录的最近轮数（默认 4：摘要占 1 条消息后，
-              总数不超过对话历史层保留窗口 5，避免下游二次摘要）。
+              总数不超过对话历史层保留窗口 5，避免下游二次摘要）；
+    l2_strategy：L2 压缩策略——"rule" 纯规则拼接（默认，零 LLM 成本，行为与
+              接入前一致）；"llm" LLM 增量摘要（src/l2_llm_summarizer.py，
+              滚动摘要状态持久化在 sessions.metadata，失败自动降级回规则）；
+    l2_summary_model：LLM 摘要使用的模型（生成类调用，timeout=300s 由客户端内置）；
+    l2_summary_max_chars：LLM 摘要长度上限（字），超出硬截断防止摘要无限增长；
+    enable_session_facts：会话关键事实开关（方案二，默认关闭）——每轮问答完成后
+              后台异步抽取原子事实（关键数字/结论）存入 session_facts 表，
+              经 ADD/UPDATE/DELETE/NOOP 冲突裁决维护；
+              读取侧在 l2_strategy="llm" 分支随滚动摘要一起注入 prompt；
+    session_facts_max：单会话 active 事实上限，超出后跳过新增（防止无限增长）；
+    session_facts_model：事实抽取与冲突裁决使用的 LLM 模型（默认 gpt-4o，
+              裁决任务对指令遵循要求高，gpt-4o 比 qwen-plus 更可靠）。
     """
     enable_l1: bool = False
     l1_store_dir: str = "data/retrieved_docs"
     enable_l2: bool = False
     l2_max_rounds: int = 4
+    l2_strategy: str = "rule"
+    l2_summary_model: str = "qwen-plus"
+    l2_summary_max_chars: int = 600
+    enable_session_facts: bool = False
+    session_facts_max: int = 50
+    session_facts_model: str = "gpt-4o"
 
 
 @dataclass(frozen=True, slots=True)

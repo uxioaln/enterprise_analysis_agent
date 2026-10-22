@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pathlib import Path
 from pyprojroot import here
 
 from app import cache
@@ -141,6 +143,11 @@ def create_app() -> FastAPI:
         description="基于 RAG 的企业研报问答 API：PDF 上传入库、SSE 流式问答、会话历史查询",
         version="1.0.0",
         lifespan=lifespan,
+        # 关闭 Swagger 文档：根路径直接返回前端聊天页面，
+        # /docs、/redoc、/openapi.json 三条路径全部返回 404
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     # 全局 CORS：需在注册路由前挂载，确保所有路由（含 SSE /chat）都经过 CORS 处理
     _add_cors_middleware(application)
@@ -149,6 +156,11 @@ def create_app() -> FastAPI:
     # 全局错误处理中间件（最外层）：捕获未处理异常，返回标准错误 JSON，不泄露堆栈
     application.add_middleware(ErrorHandlingMiddleware)
     application.include_router(router)
+    # 挂载静态文件目录：static/ 与 app/ 同级，前端 index.html 内引用的静态资源走此目录
+    # 根路径 / 由 app.api.root 直接返回 index.html，这里仅提供后续静态资源扩展位
+    static_dir = Path(__file__).resolve().parent.parent / "static"
+    if static_dir.is_dir():
+        application.mount("/static", StaticFiles(directory=static_dir), name="static")
     return application
 
 

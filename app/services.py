@@ -87,21 +87,33 @@ class PipelineService:
     # ---------- 问答 ----------
 
     def answer_question_sync(self, question: str, kind: str = "string",
-                             history: list[dict] | None = None) -> dict:
+                             history: list[dict] | None = None,
+                             session_id: str | None = None,
+                             resume_decision: str | None = None) -> dict:
         """同步调用 Pipeline 单问推理，返回结构化答案（在线程池中执行）。
         history 为前序多轮问答记录，透传给 Pipeline.answer_single_question，
         使本轮推理能感知上一轮交互。
+        session_id 作为图内 checkpointer 的 thread_id；resume_decision 非 None 时
+        从人机 interrupt 断点恢复执行（accept=采纳结束，retry=继续改写重试）。
         """
-        return self.pipeline.answer_single_question(question, kind=kind, history=history)
+        return self.pipeline.answer_single_question(
+            question, kind=kind, history=history,
+            session_id=session_id, resume=resume_decision,
+        )
 
     async def answer_question(self, question: str, kind: str = "string",
-                              history: list[dict] | None = None) -> dict:
+                              history: list[dict] | None = None,
+                              session_id: str | None = None,
+                              resume_decision: str | None = None) -> dict:
         """异步包装：把同步的 Pipeline 推理放到线程池，避免阻塞事件循环。
-        history 透传给同步实现，用于多轮上下文保持。
+        history 透传给同步实现，用于多轮上下文保持；
+        session_id / resume_decision 透传用于 checkpointer 断点续跑与人机中断恢复。
         """
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            None, lambda: self.answer_question_sync(question, kind, history)
+            None, lambda: self.answer_question_sync(
+                question, kind, history, session_id, resume_decision
+            )
         )
 
     # ---------- 流式输出（基于 openai 原生异步流式迭代器） ----------
@@ -257,6 +269,34 @@ class PipelineService:
 # 经 answer_dict["context_tokens"] 带回 process_chat；进程内存累计，服务重启后清零。
 _context_token_stats = {"rounds": 0, "total_tokens": 0}
 
+# 后台任务引用集合：持有 asyncio.create_task 的引用，防止任务在完成前被 GC 回收
+_background_tasks: set = set()
+
+
+async def _update_session_facts_bg(storage, session_id: str, question: str, answer: str) -> None:
+    """后台异步更新会话关键事实（方案二）：抽取 -> 冲突裁决 -> 落库。
+
+    独立于 SSE 事件流运行；任何异常仅记录日志（SessionFactsManager 内部
+    已对 LLM 失败做跳过处理），不影响主服务链路。
+    """
+    try:
+        from app.config import get_config
+        from src.session_facts import SessionFactsManager
+        cc_cfg = get_config().context_compression
+        manager = SessionFactsManager(
+            storage=storage,
+            model=cc_cfg.session_facts_model,
+            max_facts=cc_cfg.session_facts_max,
+        )
+        report = await manager.update_session_facts(session_id, question, answer)
+        logger.info(
+            "[会话事实] session=%s 抽取=%d 新增=%d 更新=%d 删除=%d 重复=%d 跳过=%s",
+            session_id, report.extracted, report.added, report.updated,
+            report.deleted, report.noop, report.skipped,
+        )
+    except Exception:
+        logger.exception("会话关键事实后台更新失败")
+
 
 async def process_chat(
     service: PipelineService,
@@ -264,6 +304,7 @@ async def process_chat(
     session_id: str,
     question: str,
     request: Request | None = None,
+    resume_decision: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """核心流式问答：异步生成器，逐块 yield SSE 消息。
 
@@ -285,6 +326,8 @@ async def process_chat(
       reasoning -> 分步推理与推理摘要
       delta     -> 最终答案的逐 chunk 内容（多次，来自 openai 原生流 delta.content）
       done      -> 完整结果（含相关页面 / 引用），并写入会话历史
+      interrupt -> 人机中断挂起（retry_loop.human_review 开启且低置信度），
+                   客户端携带 resume_decision 重新请求从断点恢复
       error     -> 推理或流式调用异常信息（含 type 字段区分类型）
     """
     yield format_sse("start", {"session_id": session_id, "question": question})
@@ -296,35 +339,86 @@ async def process_chat(
     try:
         # 多轮上下文保持：先读出当前 session 的前序问答历史，传给推理链路，
         # 使本轮能感知上一轮交互。history 为空列表时等同于无历史（首轮问答）。
-        history = await storage.get_history(session_id)
+        # resume_decision 非 None 时为 interrupt 断点恢复：图状态已由 checkpointer
+        # 保存，question/history 均不参与重跑，跳过历史读取与 L2 压缩。
+        history = [] if resume_decision else await storage.get_history(session_id)
 
         # L2 历史对话压缩（config.json context_compression.enable_l2 开关，默认关闭）：
-        # 超过保留窗口时，早期轮合并为一条摘要（纯规则，不调 LLM），仅最近 N 轮完整保留；
+        # 超过保留窗口时，早期轮合并为一条摘要，仅最近 N 轮完整保留；
         # 关闭时透传原始历史，链路行为与接入前完全一致（便于 A/B 对比接入效果）。
+        # 压缩策略由 context_compression.l2_strategy 决定：
+        #   "rule"（默认）：纯规则拼接，零 LLM 成本；
+        #   "llm"：LLM 增量摘要（状态持久化在会话存储，失败自动降级回规则）。
         from app.config import get_config
         cc_cfg = get_config().context_compression
         if cc_cfg.enable_l2 and history:
-            from src.context_compression import L2HistoryCompressor, Message
-            l2 = L2HistoryCompressor(max_rounds=cc_cfg.l2_max_rounds)
-            # 第 1 步：存储记录映射为 Message 序列（user/assistant 交替）
-            msgs: list = []
-            for r in history:
-                msgs.append(Message(role="user", content=r.get("question", "")))
-                msgs.append(Message(role="assistant", content=r.get("final_answer", "")))
-            # 第 2 步：超窗自动压缩（早期轮合并为 1 条摘要，最近 N 轮原样保留）
-            # 第 3 步：转回 history 格式（摘要消息作为首条"问/答"对，无前置 user 时用占位问题）
-            history, pending_q = [], None
-            for m in l2.compress(msgs):
-                if m.role == "user":
-                    pending_q = m.content
-                else:
-                    history.append({"question": pending_q or "[对话历史摘要]",
-                                    "final_answer": m.content})
-                    pending_q = None
+            if cc_cfg.l2_strategy == "llm":
+                from src.l2_llm_summarizer import L2LLMSummarizer
+                # 第 1 步：读取持久化的滚动摘要状态（摘要文本 + 已覆盖轮数）
+                stored_summary, covered = await storage.get_l2_summary(session_id)
+                # 第 2 步：仅把"上次摘要后新完成的轮次"折叠进摘要（无新增则零 LLM 调用）
+                summarizer = L2LLMSummarizer(
+                    max_rounds=cc_cfg.l2_max_rounds,
+                    model=cc_cfg.l2_summary_model,
+                    summary_max_chars=cc_cfg.l2_summary_max_chars,
+                )
+                l2_result = await summarizer.compress_history(history, stored_summary, covered)
+                history = l2_result.history
+                # 第 3 步：摘要状态有推进时写回存储，下次请求直接复用
+                if l2_result.covered_rounds != covered or l2_result.summary != stored_summary:
+                    await storage.set_l2_summary(
+                        session_id, l2_result.summary, l2_result.covered_rounds
+                    )
+                # 第 4 步（方案二）：会话关键事实随摘要一起注入 prompt
+                # facts 由每轮问答完成后的后台任务抽取维护（session_facts 表），
+                # 保证关键数字/结论在多轮压缩后仍精确可用
+                if cc_cfg.enable_session_facts:
+                    from src.session_facts import format_facts_for_prompt
+                    active_facts = await storage.get_active_facts(session_id)
+                    facts_block = format_facts_for_prompt(active_facts[: cc_cfg.session_facts_max])
+                    if facts_block and history:
+                        first = history[0]
+                        if first.get("question") == "[对话历史摘要]":
+                            # 已有摘要占位对：facts 拼接在摘要之后（构造新 dict，不改原引用）
+                            history = [
+                                {
+                                    "question": first["question"],
+                                    "final_answer": f"{first.get('final_answer', '')}\n\n{facts_block}",
+                                },
+                                *history[1:],
+                            ]
+                        else:
+                            # 未超窗无摘要占位对：facts 作为独立占位对置于历史最前
+                            history = [
+                                {"question": "[会话关键事实]", "final_answer": facts_block},
+                                *history,
+                            ]
+            else:
+                from src.context_compression import L2HistoryCompressor, Message
+                l2 = L2HistoryCompressor(max_rounds=cc_cfg.l2_max_rounds)
+                # 第 1 步：存储记录映射为 Message 序列（user/assistant 交替）
+                msgs: list = []
+                for r in history:
+                    msgs.append(Message(role="user", content=r.get("question", "")))
+                    msgs.append(Message(role="assistant", content=r.get("final_answer", "")))
+                # 第 2 步：超窗自动压缩（早期轮合并为 1 条摘要，最近 N 轮原样保留）
+                # 第 3 步：转回 history 格式（摘要消息作为首条"问/答"对，无前置 user 时用占位问题）
+                history, pending_q = [], None
+                for m in l2.compress(msgs):
+                    if m.role == "user":
+                        pending_q = m.content
+                    else:
+                        history.append({"question": pending_q or "[对话历史摘要]",
+                                        "final_answer": m.content})
+                        pending_q = None
 
         remaining = max(1.0, deadline - time.time())
         answer_dict = await asyncio.wait_for(
-            service.answer_question(question, history=history), timeout=remaining
+            service.answer_question(
+                question, history=history,
+                session_id=session_id, resume_decision=resume_decision,
+            ),
+            timeout=remaining,
         )
     except asyncio.TimeoutError:
         yield format_sse("error", {"type": "timeout", "message": "模型服务响应超时，请重试"})
@@ -344,6 +438,16 @@ async def process_chat(
         return
 
     elapsed = time.time() - t0
+
+    # ---- 人机 interrupt 挂起（retry_loop.human_review 开启且低置信度）----
+    # 图已在 checkpointer 落断点，向客户端推送 interrupt 事件（含轮次/置信度/反思），
+    # 不写历史、不推 done；客户端携带 resume_decision 重新请求即可从断点恢复
+    if answer_dict.get("interrupted"):
+        yield format_sse("interrupt", {
+            "session_id": session_id,
+            "payload": answer_dict.get("interrupt") or {},
+        })
+        return
 
     # 上下文Token统计：取出下游在调用LLM前统计的 final_prompt token 数，维护运行平均；
     # 用 pop 移除该内部字段，避免混入后续 done 事件与会话历史写入
@@ -488,6 +592,16 @@ async def process_chat(
         forced_exit=bool(answer_dict.get("retry_metadata", {}).get("forced_exit", False)) if isinstance(answer_dict.get("retry_metadata"), dict) else False,
     )
 
+    # 方案二：会话关键事实后台抽取与裁决（create_task 独立运行，不阻塞 done 推送；
+    # LLM 失败在 SessionFactsManager 内部自动跳过本轮，异常仅记录日志）
+    if cc_cfg.enable_session_facts:
+        facts_task = asyncio.create_task(
+            _update_session_facts_bg(storage, session_id, question, final_answer)
+        )
+        # 持有任务引用防止 GC 提前回收，完成后自动移出集合
+        _background_tasks.add(facts_task)
+        facts_task.add_done_callback(_background_tasks.discard)
+
     yield format_sse(
         "done",
         {
@@ -503,5 +617,10 @@ async def process_chat(
             "confidence": answer_dict.get("confidence"),
             "retry_metadata": answer_dict.get("retry_metadata"),
             "forced_exit": bool(answer_dict.get("retry_metadata", {}).get("forced_exit", False)) if isinstance(answer_dict.get("retry_metadata"), dict) else False,
+            # 上下文 token 用量（长程验证脚本与可观测用）：复用前面已 pop 出的局部变量，
+            # 不写入会话历史，仅作为可观测字段随 done 事件推送；与 batch_generate 路径互不干扰
+            "prompt_tokens": real_prompt_tokens,
+            "completion_tokens": real_completion_tokens,
+            "context_tokens": ctx_tokens,
         },
     )
