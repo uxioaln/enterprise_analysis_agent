@@ -66,4 +66,12 @@ celery_app.conf.update(
     # 单个任务硬超时：MinerU 解析含轮询等待，放宽到 30 分钟
     task_soft_time_limit=1740,
     task_time_limit=1800,
+    # 周期任务（spec R8-1）：每小时清理超期未确认上传（beat 进程的启动命令见
+    # 模块顶部 docstring；未部署 beat 时 API 层惰性清理兜底，不影响 TTL 语义）
+    beat_schedule={
+        "cleanup-pending-uploads": {
+            "task": "app.tasks.cleanup_pending_uploads",
+            "schedule": 3600.0,
+        },
+    },
 )

@@ -70,6 +70,8 @@ services:
       - ./data:/app/data
       # 配置文件单独挂载：宿主机修改 config.json 后由 _config_watcher 热重载，无需重启容器
       - ./config.json:/app/config.json
+      # 前端页面目录：镜像构建时未 COPY static/，通过只读挂载提供给容器（根路径 / 返回 index.html）
+      - ./static:/app/static:ro
       # 二开热更新：源码只读挂载，宿主机改代码后容器内立即生效（:ro 防止容器内误写宿主文件）
       - ./app:/app/app:ro
       - ./src:/app/src:ro
@@ -131,6 +133,39 @@ services:
       - ./app:/app/app:ro
       - ./src:/app/src:ro
       - ./main.py:/app/main.py:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - kb-net
+
+  # ------------------------------------------------------------------
+  # Celery beat：周期任务调度（每小时清理超期未确认上传，spec R8-1）
+  # ------------------------------------------------------------------
+  beat:
+    # 复用 api 构建出的镜像，保证与 api/worker 代码完全一致
+    image: kb-rag:latest
+    container_name: kb-beat
+    restart: unless-stopped
+    entrypoint: ["celery"]
+    command:
+      - -A
+      - app.celery_app:celery_app
+      - beat
+      - --loglevel=info
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      KB_REDIS__URL: redis://redis:6379/0
+      PYTHONPATH: /app
+      TZ: Asia/Shanghai
+    working_dir: /app
+    volumes:
+      # beat 只做调度，无需 data 卷；但保持与 worker 一致的源码挂载，避免配置漂移
+      - ./config.json:/app/config.json:ro
+      - ./app:/app/app:ro
+      - ./src:/app/src:ro
     depends_on:
       redis:
         condition: service_healthy

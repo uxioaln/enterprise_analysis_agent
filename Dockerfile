@@ -78,6 +78,7 @@ RUN uv pip install --system \
 COPY app/ ./app/
 COPY src/ ./src/
 COPY scripts/ ./scripts/
+COPY static/ ./static/
 COPY main.py config.json ./
 
 # pyprojroot.here() 以 requirements.txt 等文件定位项目根，/app 已满足；

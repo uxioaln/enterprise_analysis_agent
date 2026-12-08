@@ -476,6 +476,12 @@ class Pipeline:
         """
         from src.retrieval_evaluator import evaluate, ConfidenceScore
         from src.query_rewriter import rewrite_query, RewrittenQuery
+        # 共享重试策略模块：达标/轮数/最优保留/元数据结构与图内条件边同一份代码，
+        # 使"两链路行为统一"从人工同步约定变成代码保证
+        from src.retry_policy import (
+            apply_rewrite_to_round, beats_best_overall, build_round_metadata,
+            build_retry_metadata_envelope, is_confidence_passed, is_retry_exhausted,
+        )
 
         original_query = question
         current_query = question
@@ -529,29 +535,26 @@ class Pipeline:
                   f"faithfulness={confidence.faithfulness:.2f}, "
                   f"completeness={confidence.completeness:.2f}")
 
-            # 记录本轮元数据
-            round_meta = {
-                "attempt": attempt + 1,
-                "query": current_query,
-                "confidence": confidence.to_dict(),
-                "critique": confidence.critique,
-                "strategy": "",
-                "rationale": "",
-            }
-            retry_metadata.append(round_meta)
+            # 记录本轮元数据（结构与图内 evaluate 节点一致，走共享策略模块），
+            # 附带本轮答案的 answer_digest（关键数字集合）供 fidelity 断言比对
+            retry_metadata.append(
+                build_round_metadata(attempt + 1, current_query,
+                                     confidence.to_dict(), confidence.critique,
+                                     answer_dict.get("final_answer", "")))
 
-            # 保留最佳结果（置信度最高的一轮）
-            if best_confidence is None or confidence.overall > best_confidence.overall:
+            # 保留最佳结果（置信度最高的一轮），规则走共享策略模块
+            if best_confidence is None or beats_best_overall(
+                    confidence.overall, best_confidence.overall):
                 best_answer_dict = dict(answer_dict)
                 best_contexts = list(contexts)
                 best_confidence = confidence
 
-            # 4. 判断阈值
-            if confidence.overall > threshold:
+            # 4. 判断阈值（判定规则走共享策略模块）
+            if is_confidence_passed(confidence.overall, threshold):
                 print(f"[重试循环] 置信度 {confidence.overall:.2f} > 阈值 {threshold}，停止重试")
                 forced_exit = False
                 break
-            elif attempt < max_retries:
+            elif not is_retry_exhausted(attempt + 1, max_retries):
                 # 5. rewrite_query
                 docs_summary = "\n".join(contexts[:3])[:1000] if contexts else ""
                 rewritten = rewrite_query(
@@ -562,24 +565,21 @@ class Pipeline:
                     model=rewrite_model,
                 )
                 print(f"[重试循环] 改写结果: {rewritten.rewritten_query} (策略: {rewritten.rewrite_strategy})")
-                # 更新下一轮的查询与元数据
+                # 更新下一轮的查询与元数据（回填走共享策略模块）
                 current_query = rewritten.rewritten_query
-                retry_metadata[-1]["strategy"] = rewritten.rewrite_strategy
-                retry_metadata[-1]["rationale"] = rewritten.rationale
+                apply_rewrite_to_round(
+                    retry_metadata[-1], rewritten.rewrite_strategy, rewritten.rationale)
                 round_elapsed = time.time() - t_round
                 print(f"[重试循环] 第 {attempt+1} 轮耗时: {round_elapsed:.2f} 秒")
             else:
                 print(f"[重试循环] 已达最大重试次数 {max_retries}，使用最佳结果")
                 forced_exit = True
 
-        # 最终输出增加 confidence 和 retry_metadata 字段
+        # 最终输出增加 confidence 和 retry_metadata 字段（信封结构走共享策略模块）
         best_answer_dict["confidence"] = best_confidence.to_dict() if best_confidence else {}
-        best_answer_dict["retry_metadata"] = {
-            "rounds": retry_metadata,
-            "forced_exit": forced_exit,
-            "total_attempts": len(retry_metadata),
-            "final_confidence": best_confidence.to_dict() if best_confidence else {},
-        }
+        best_answer_dict["retry_metadata"] = build_retry_metadata_envelope(
+            retry_metadata, forced_exit,
+            best_confidence.to_dict() if best_confidence else {})
         return best_answer_dict, best_contexts
 
     def answer_with_tools(self, question: str, kind: str = "string",

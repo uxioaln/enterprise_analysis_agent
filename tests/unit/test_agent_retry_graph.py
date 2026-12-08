@@ -18,6 +18,8 @@
 #        resume_decision 恢复时跳过历史读取与 L2 压缩
 #   4. ChatRequest.resume_decision 入参校验
 import json
+import tempfile
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -53,6 +55,16 @@ class _FakeProcessor:
     def __init__(self):
         self.openai_processor = _FakeLLM()
         self.gen_calls = 0
+        # 临时分块库目录（含"兴业银行"条目）：对齐 QuestionsProcessor 的
+        # documents_dir 契约，供 load_schema 的公司名归一化匹配（L0 精确命中）；
+        # 目录随实例生命周期自动清理
+        self._tmp = tempfile.TemporaryDirectory()
+        documents_dir = Path(self._tmp.name)
+        (documents_dir / "doc.json").write_text(
+            json.dumps({"metainfo": {"company_name": "兴业银行", "sha1": "s0"},
+                        "content": {"chunks": [], "pages": []}}, ensure_ascii=False),
+            encoding="utf-8")
+        self.documents_dir = documents_dir
 
     def _retrieve_for_company(self, company_name, query):
         return [{"text": f"兴业银行2024年不良贷款率为1.07%（查询：{query}）", "page": 57}]

@@ -179,14 +179,18 @@ class PipelineService:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, lambda: self.ingest_pdf_sync(file_name, company_name))
 
-    def register_pdf(self, file_name: str, company_name: str) -> dict:
+    def register_pdf(self, file_name: str, company_name: str, full_name: str | None = None) -> dict:
         """登记 subset 条目（POST /upload 异步化的前置步骤，供 API 层调用）。
 
         解析、分块、向量化等耗时步骤已交由 Celery 任务 parse_and_index_pdf 执行，
         API 层仅完成 subset.csv 登记（取得 sha1）。MinerU 解析改为签名 URL 直传本地文件，
         无需再上传 OSS。
+
+        full_name：上传侧反显确认方案（docs/upload_confirmation_spec.md R4-1）新增的
+        公司注册全称列，由文档抽取引擎（src/company_extractor.py）从 PDF 扉页抽取、
+        经用户确认后传入；旧调用方不传时保持原三列行为，向后兼容（C-7）。
         """
-        sha1 = self._ensure_subset_entry(file_name, company_name)
+        sha1 = self._ensure_subset_entry(file_name, company_name, full_name=full_name)
         return {"file_name": file_name, "company_name": company_name, "sha1": sha1}
 
     def ingest_pdf_sync(self, file_name: str, company_name: str) -> dict:
@@ -215,10 +219,12 @@ class PipelineService:
         print(f"[上传] 入库完成: {file_name}，总耗时 {elapsed:.2f} 秒")
         return {"file_name": file_name, "company_name": company_name, "sha1": sha1}
 
-    def _ensure_subset_entry(self, file_name: str, company_name: str) -> str:
+    def _ensure_subset_entry(self, file_name: str, company_name: str, full_name: str | None = None) -> str:
         """确保 subset.csv 中存在该文件的条目，返回其 sha1。
 
         已存在则复用原 sha1；不存在则追加一行，sha1 用 stock_ + uuid 生成。
+        full_name：R4-1 新增列（文档抽取的公司注册全称），None 时写空串；
+        旧 subset.csv 无该列时读入后自动补齐，旧代码按列名访问不受影响（C-7）。
         """
         subset_path: Path = self.pipeline.paths.subset_path
         if subset_path.exists():
@@ -228,19 +234,68 @@ class PipelineService:
                 # 与 src 内部保持一致的编码兼容策略
                 df = pd.read_csv(subset_path, encoding="gbk")
         else:
-            df = pd.DataFrame(columns=["file_name", "company_name", "sha1"])
+            df = pd.DataFrame(columns=["file_name", "company_name", "sha1", "full_name"])
 
         # 已登记的文件直接复用 sha1
         existing = df[df["file_name"] == file_name]
         if not existing.empty:
             return str(existing.iloc[0]["sha1"])
 
+        # 旧格式 subset.csv 缺 full_name 列时补齐空列，保证新列写入不报错（C-7）
+        if "full_name" not in df.columns:
+            df["full_name"] = ""
+
         sha1 = f"stock_{uuid.uuid4().hex[:12]}"
-        new_row = pd.DataFrame([{"file_name": file_name, "company_name": company_name, "sha1": sha1}])
+        new_row = pd.DataFrame([{
+            "file_name": file_name,
+            "company_name": company_name,
+            "sha1": sha1,
+            "full_name": full_name if full_name else "",
+        }])
         df = pd.concat([df, new_row], ignore_index=True)
         df.to_csv(subset_path, index=False, encoding="utf-8")
         print(f"[上传] 已在 subset.csv 登记新文件: {file_name} -> {sha1}")
         return sha1
+
+    def has_subset_entry(self, file_name: str) -> bool:
+        """判断 subset.csv 是否已登记该文件（确认接口回滚前用于区分新增与复用）。
+
+        回滚时只有"本次确认新增"的行才允许删除；若该文件原本就在库中（同名文件
+        重复上传，_ensure_subset_entry 会复用既有 sha1），删除会误伤存量条目，
+        使既有文档在检索侧失联。
+        """
+        subset_path: Path = self.pipeline.paths.subset_path
+        if not subset_path.exists():
+            return False
+        try:
+            df = pd.read_csv(subset_path, encoding="utf-8")
+        except UnicodeDecodeError:
+            df = pd.read_csv(subset_path, encoding="gbk")
+        if "file_name" not in df.columns:
+            return False
+        return not df[df["file_name"] == file_name].empty
+
+    def remove_subset_entry(self, file_name: str) -> None:
+        """删除 subset.csv 中该文件的条目（确认接口入库失败时的回滚专用，R2-2 完整性保障）。
+
+        仅在 /upload/confirm 的"已移 PDF 但 Celery 提交失败"分支调用，
+        与 PDF 回移 pending 目录配套，保证确认失败后系统回到待确认状态。
+        文件不存在（无该条目）时静默返回。
+        """
+        subset_path: Path = self.pipeline.paths.subset_path
+        if not subset_path.exists():
+            return
+        try:
+            df = pd.read_csv(subset_path, encoding="utf-8")
+        except UnicodeDecodeError:
+            df = pd.read_csv(subset_path, encoding="gbk")
+        if "file_name" not in df.columns:
+            return
+        remaining = df[df["file_name"] != file_name]
+        if len(remaining) == len(df):
+            return
+        remaining.to_csv(subset_path, index=False, encoding="utf-8")
+        print(f"[上传回滚] 已从 subset.csv 移除条目: {file_name}")
 
     def _vectorize_single_report(self, file_name: str) -> None:
         """只对指定文件新产出的分块 JSON 生成 FAISS 索引。
@@ -434,7 +489,12 @@ async def process_chat(
     except Exception as e:
         # 业务异常：检索不到文档、FAISS 索引未找到等，向客户端暴露可读信息
         logger.exception("answer_question failed")
-        yield format_sse("error", {"type": "business", "message": f"推理失败: {e}"})
+        message = str(e)
+        # 检索层兜底也失配时抛出的英文内部错误，在 SSE 边界转译为面向用户的提示
+        # （Agent 抽参层已在上游给出中文友好文案，此处仅覆盖非 Agent 直连检索的路径）
+        if "No report found" in message:
+            message = "未找到该公司的年报文档，请确认公司名称（可尝试使用公司全称或简称）后重试"
+        yield format_sse("error", {"type": "business", "message": f"推理失败: {message}"})
         return
 
     elapsed = time.time() - t0

@@ -80,3 +80,22 @@ def parse_and_index_pdf(self, company_name: str, file_name: str, sha1: str) -> d
     }
     logger.info("[parse_and_index_pdf] 处理成功: file=%s, sha1=%s", file_name, sha1)
     return result
+
+
+@celery_app.task(name="app.tasks.cleanup_pending_uploads")
+def cleanup_pending_uploads() -> dict:
+    """周期清理超期未确认的上传（spec R8-1，docs/upload_confirmation_spec.md）。
+
+    由 Celery beat 每小时调度（部署了 beat 进程时的兜底路径）；API 层的
+    POST /upload 与 POST /upload/confirm 已带惰性清理，单 worker 无 beat
+    的部署同样满足 TTL 语义（A-7）。清理超期（默认 24h）pending 目录：
+    临时 PDF 文件与 meta.json 一并删除，释放磁盘。
+    """
+    from app.upload_confirmation import PENDING_TTL_SECONDS, cleanup_expired, pending_root
+
+    root_path = here() / "data" / "stock_data"
+    root = pending_root(root_path)
+    cleaned = cleanup_expired(root, ttl_seconds=PENDING_TTL_SECONDS)
+    if cleaned:
+        logger.info("[cleanup_pending_uploads] 本次清理 %d 条超期上传", cleaned)
+    return {"cleaned": cleaned}

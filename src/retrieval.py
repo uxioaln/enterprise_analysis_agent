@@ -32,6 +32,20 @@ class BM25Retriever:
                     document_path = path
                     document = doc
                     break
+        # 公司名归一化兜底：精确匹配失配时（输入为注册全称/简称变体/错别字等），
+        # 经三层匹配（L0 精确/L1 规范化/L2 相似度）修正后按修正名定位文档；
+        # 复用 matcher 已构建的文件级映射直接定位，避免二次全量 json.load。
+        # 原有精确匹配逻辑保持不变，精确命中的行为与耗时不受影响（纵深防御层）
+        if document_path is None:
+            # 延迟导入，避免模块加载期的循环依赖风险
+            from src.company_matcher import find_company_document, match_company
+            matched = match_company(self.documents_dir, company_name)
+            if matched is not None and matched.name != company_name:
+                doc_path = find_company_document(self.documents_dir, matched.name)
+                if doc_path is not None:
+                    with open(doc_path, 'r', encoding='utf-8') as f:
+                        document = json.load(f)
+                    document_path = doc_path
         if document_path is None:
             raise ValueError(f"No report found with '{company_name}' company name.")
         # 加载对应的BM25索引，文件名用 sha1
@@ -216,6 +230,19 @@ class VectorRetriever:
                 if company_name in metainfo.get("file_name", ""):
                     target_report = report
                     break
+        # 第三遍：公司名归一化兜底（纵深防御层）——前两遍均失配时，
+        # 经三层匹配修正公司名后在已加载库中重扫；候选集与 metainfo.company_name
+        # 同源，修正名必然可命中。前两遍精确/文件名包含逻辑保持不变（C1）。
+        if target_report is None:
+            # 延迟导入，避免模块加载期的循环依赖风险
+            from src.company_matcher import match_company
+            matched = match_company(self.documents_dir, company_name)
+            if matched is not None and matched.name != company_name:
+                for report in self.all_dbs:
+                    metainfo = report.get("document", {}).get("metainfo", {})
+                    if metainfo.get("company_name") == matched.name:
+                        target_report = report
+                        break
         if target_report is None:
             _log.error(f"No report found with '{company_name}' company name.")
             raise ValueError(f"No report found with '{company_name}' company name.")

@@ -128,6 +128,59 @@ class TaskSubmitResponse(BaseModel):
     status: str = "pending"
 
 
+class CompanyCandidate(BaseModel):
+    """上传侧反显确认：抽取引擎产出的单个公司名候选（spec R1-1）"""
+    company_name: str
+    score: float = 0.0
+    source: str = ""
+
+
+class UploadPendingResponse(BaseModel):
+    """POST /upload（skip_confirm=false 确认流）响应体：待用户确认公司名（spec R2-1）
+
+    status 固定为 pending_confirmation；确认前不写 subset、不启动解析（R2-2），
+    客户端收集用户选择后调 POST /upload/confirm。
+    """
+    upload_id: str
+    file_name: str
+    candidates: List[CompanyCandidate] = []
+    status: str = "pending_confirmation"
+    # 抽取详情：扉页自标注的公司简称/全称/证券代码（可能为 None，R4-1 沉淀用）
+    full_name: Optional[str] = None
+    short_name: Optional[str] = None
+    stock_code: Optional[str] = None
+
+
+class ConfirmUploadRequest(BaseModel):
+    """POST /upload/confirm 请求体（spec R3-1）
+
+    company_name：用户选定的候选或手输修正值（2-50 字）；
+    full_name：可选的公司注册全称（手输或修正时携带，R4-1）；
+    force：手输名与已有公司相似被反问（409）后，用户确认关联已有条目时置 true。
+    """
+    upload_id: str = Field(..., min_length=8, max_length=64, description="上传时返回的待确认上传 ID")
+    company_name: str = Field(..., min_length=2, max_length=50, description="确认的公司名（候选之一或手输修正值）")
+    full_name: Optional[str] = Field(default=None, max_length=50, description="公司注册全称（可选）")
+    force: bool = Field(default=False, description="歧义反问后确认关联已有公司条目时置 true")
+
+    @field_validator("upload_id")
+    @classmethod
+    def validate_upload_id(cls, v: str) -> str:
+        """校验上传 ID：仅允许字母、数字、连字符（uuid 格式，防路径穿越）"""
+        if not re.fullmatch(r"[0-9a-zA-Z-]+", v):
+            raise ValueError("upload_id 仅允许字母、数字与连字符")
+        return v
+
+
+class ConfirmUploadResponse(BaseModel):
+    """POST /upload/confirm 响应体：确认成功返回 Celery 任务 ID（spec R3-2）"""
+    task_id: str
+    status: str = "pending"
+    company_name: str
+    file_name: str
+    sha1: str = ""
+
+
 class TaskStatusResponse(BaseModel):
     """GET /tasks/{task_id} 响应体：Celery 任务状态查询"""
     task_id: str

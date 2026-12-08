@@ -208,3 +208,9 @@ data/redis/
 /data/checkpoints.sqlite-wal
 /data/checkpoints.sqlite-shm
 /data/langfuse/
+
+# IDE 分享产物（HTML 打包 zip，本地生成，不入库）
+.trae-html-share-packages/
+
+# 第三方前端库本地副本（项目内无引用，页面走 CDN）
+/assets/mermaid.min.js

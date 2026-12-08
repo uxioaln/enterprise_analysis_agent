@@ -125,6 +125,36 @@ def _tool_compare_companies(processor, args: dict) -> list:
     return aggregated
 
 
+def _tool_calculator(processor, args: dict) -> list:
+    # 确定性计算：对问题文本中已给出的数字做单位换算/同比/比率，无 LLM 心算。
+    # 返回结果 page 为 None（派生数字天然不在任何页面上），但 page 键必须存在——
+    # 下游 _validate_page_references 用 result['page'] 直接取键，缺键会 KeyError。
+    # text 含完整 formula，为派生数字提供可人工复核的替代性溯源通道。
+    # 延迟导入，避免 app -> src 的加载期依赖
+    from src.calculator import calculate
+    result = calculate(args["op"], args["operands"], args.get("target_unit"))
+    text = (f"计算类型：{args['op']}\n"
+            f"计算过程：{result['formula']}\n"
+            f"计算结果：{result['value']} {result['unit']}")
+    return [{"page": None, "text": text, "source": "calculator"}]
+
+
+def _tool_table_query(processor, args: dict) -> list:
+    # 表格确定性查询：按公司扫描分块库表格块（sub_type=='table'），
+    # 表名关键词入围 + 可选行关键词过滤。不走向量检索，避免表格拍平文本
+    # 被关键词稀释导致的检索失配（实测失效模式：分项数据误判"未披露"）。
+    # 空结果返回 [] 不抛错——"表格中确实没有"是证据而非错误，由 generate
+    # 自然产出"未披露"，与检索通道的 ValueError 语义有意区分。
+    # 延迟导入，避免 app -> src 的加载期依赖
+    from src.table_query import query_tables
+    return query_tables(
+        processor.documents_dir,
+        args["company_name"],
+        args["table_keyword"],
+        args.get("row_filter"),
+    )
+
+
 # ── 工具注册表：Markdown Skills 定义格式映射为 RAG 工具（保持 JSON Schema 结构，内容为 RAG 工具）──
 
 TOOL_REGISTRY = {
@@ -136,7 +166,9 @@ TOOL_REGISTRY = {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "company_name": {"type": "string", "description": "公司全称，需与年报中一致"},
+                    "company_name": {"type": "string",
+                                     "description": "公司名称，原样取自用户问题（简称或全称均可），"
+                                                    "不要自行扩写为注册全称，系统会自动归一化匹配"},
                     "query": {"type": "string", "description": "检索查询语句"},
                 },
                 "required": ["company_name", "query"],
@@ -149,14 +181,18 @@ TOOL_REGISTRY = {
     ),
     "get_financial_data": RagToolSpec(
         name="get_financial_data",
-        brief="定位公司年报中的精确财务指标数值（营收/利润/资产/负债等），数字密集段落优先",
+        brief="定位公司年报中的精确财务指标数值（营收/利润/资产/负债等），数字密集段落优先；"
+              "同一公司内部不同业务/渠道/指标/年份之间的对比题（如'哪个渠道同比增长率更高'）"
+              "也使用本工具",
         schema_json={
             "name": "get_financial_data",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "metric": {"type": "string", "description": "财务指标名称，如 营业收入、总资产"},
-                    "company_name": {"type": "string", "description": "公司全称"},
+                    "company_name": {"type": "string",
+                                     "description": "公司名称，原样取自用户问题（简称或全称均可），"
+                                                    "不要自行扩写为注册全称，系统会自动归一化匹配"},
                     "year": {"type": "integer", "description": "会计年度，如 2022"},
                 },
                 "required": ["metric", "company_name"],
@@ -169,7 +205,9 @@ TOOL_REGISTRY = {
     ),
     "compare_companies": RagToolSpec(
         name="compare_companies",
-        brief="对多家公司的同一指标分别检索并聚合上下文，用于比较类问题",
+        brief="对多家公司的同一指标分别检索并聚合上下文，仅限两家及以上不同公司之间的跨公司比较；"
+              "问题中只出现一家公司时绝不使用本工具，同一公司内部两个口径/业务/渠道/指标的对比"
+              "应使用 get_financial_data",
         schema_json={
             "name": "compare_companies",
             "parameters": {
@@ -177,7 +215,9 @@ TOOL_REGISTRY = {
                 "properties": {
                     "metric": {"type": "string", "description": "待比较的指标"},
                     "companies": {"type": "array", "items": {"type": "string"},
-                                  "description": "待比较的公司全称列表"},
+                                  "description": "待比较的公司名称列表，原样取自用户问题"
+                                                 "（简称或全称均可），不要自行扩写为注册全称，"
+                                                 "系统会自动归一化匹配"},
                 },
                 "required": ["metric", "companies"],
             },
@@ -186,6 +226,60 @@ TOOL_REGISTRY = {
                         "description": "各公司相关段落聚合结果"}},
         },
         handler=_tool_compare_companies,
+    ),
+    "calculator": RagToolSpec(
+        name="calculator",
+        brief="对问题文本中已明确给出的数字做确定性计算（元/万元/亿元单位换算、同比、比率），"
+              "返回带完整计算过程的结果；仅当操作数已在问题中给出时使用，"
+              "需要先从年报中查找数字的题不适用本工具",
+        schema_json={
+            "name": "calculator",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["convert_unit", "yoy", "ratio"],
+                           "description": "计算类型：convert_unit=单位换算；yoy=同比；ratio=比率"},
+                    "operands": {"type": "array", "items": {"type": "string"},
+                                 "description": "字符串数字列表，保留原文单位，如 [\"615.22亿\", \"580.10亿\"]；"
+                                                "convert_unit 需 1 个；yoy 需 2 个 [本期, 基期]；"
+                                                "ratio 需 2 个 [分子, 分母]"},
+                    "target_unit": {"type": "string",
+                                    "description": "目标单位，仅 convert_unit 必填：元/万元/亿元"},
+                },
+                "required": ["op", "operands"],
+            },
+            "returns": {"type": "array", "items": {"type": "object",
+                        "properties": {"page": {"type": "null"}, "text": {"type": "string"}},
+                        "description": "计算结果（无页码，text 含完整计算过程）"}},
+        },
+        handler=_tool_calculator,
+    ),
+    "table_query": RagToolSpec(
+        name="table_query",
+        brief="查询指定公司年报中的表格分项明细（按表名关键词定位表格，可选行关键词过滤行），"
+              "适用于'营业收入的分地区/分产品构成''前五大客户销售额明细'等直接要表格原始行数据的题；"
+              "单一指标的数值查询、含'同比/变化率/占比变化'等需要对比或计算的题、"
+              "应使用 get_financial_data；calculator 仅处理操作数已在问题文本里的纯计算题",
+        schema_json={
+            "name": "table_query",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "company_name": {"type": "string",
+                                     "description": "公司名称，原样取自用户问题（简称或全称均可），"
+                                                    "不要自行扩写为注册全称，系统会自动归一化匹配"},
+                    "table_keyword": {"type": "string",
+                                      "description": "表名关键词，匹配表格标题，如 营业收入、客户"},
+                    "row_filter": {"type": "string",
+                                   "description": "可选，行关键词，只返回含该词的行，如 国外、直销"},
+                },
+                "required": ["company_name", "table_keyword"],
+            },
+            "returns": {"type": "array", "items": {"type": "object",
+                        "properties": {"page": {"type": "integer"}, "text": {"type": "string"}},
+                        "description": "命中的表格行（含表头与单位信息）"}},
+        },
+        handler=_tool_table_query,
     ),
 }
 
@@ -322,6 +416,51 @@ def _make_nodes(processor, model: str):
         missing = [k for k in params.get("required", []) if k not in args]
         if missing:
             raise ValueError(f"工具 {spec.name} 缺少必填参数: {missing}")
+        # ── 公司名归一化（并入 load_schema 末尾，不拆独立节点）──
+        # LLM 抽参可能把用户所说的简称扩写为注册全称、附加多余后缀或含错别字，
+        # 与分块库 metainfo.company_name 做三层匹配（L0 精确/L1 规范化/L2 相似度），
+        # 命中则回写修正名并在 tool_trace 记录修正轨迹（可观测）；
+        # 单公司失配快速失败（沿用本节点既有的 ValueError 语义，与缺参分支一致），
+        # 多公司（compare_companies）采用部分失败语义：跳过失配公司、保留已匹配的。
+        # 延迟导入，避免 app -> src 的加载期依赖
+        from src.company_matcher import match_company
+        if isinstance(args.get("company_name"), str) and args["company_name"].strip():
+            matched = match_company(processor.documents_dir, args["company_name"])
+            if matched is None:
+                raise ValueError(
+                    f"未在知识库中找到公司「{args['company_name']}」的年报，请确认公司名称后重试")
+            if matched.name != args["company_name"]:
+                tool_trace.append(
+                    f"company_name 归一化: '{args['company_name']}' -> "
+                    f"'{matched.name}' ({matched.method})")
+                args["company_name"] = matched.name
+        if isinstance(args.get("companies"), list) and args["companies"]:
+            matched_names: list[str] = []
+            missing_companies: list[str] = []
+            for company in args["companies"]:
+                if not isinstance(company, str) or not company.strip():
+                    continue
+                matched = match_company(processor.documents_dir, company)
+                if matched is None:
+                    missing_companies.append(company)
+                elif matched.name not in matched_names:
+                    # 去重：归一化后同一家公司的不同写法只保留一个规范名
+                    if matched.name != company:
+                        tool_trace.append(
+                            f"companies 归一化: '{company}' -> "
+                            f"'{matched.name}' ({matched.method})")
+                    matched_names.append(matched.name)
+            if missing_companies:
+                # 部分失败语义（D4）：未匹配的公司跳过，已匹配的继续回答；
+                # 跳过清单存入私有参数，由 execute_tool 注入合成上下文，
+                # 让生成层显式感知"该公司无数据"，避免误导性对比答案
+                tool_trace.append(
+                    f"compare_companies 部分公司未匹配已跳过: {missing_companies}")
+                args["_skipped_companies"] = missing_companies
+            if not matched_names:
+                raise ValueError(
+                    f"未在知识库中找到公司 {missing_companies} 的年报，请确认公司名称后重试")
+            args["companies"] = matched_names
         return {"spec": spec, "args": args}
 
     def execute_tool(state: AgentState) -> dict:
@@ -330,6 +469,19 @@ def _make_nodes(processor, model: str):
         spec = state["spec"]
         args = state["args"]
         results = spec.handler(processor, args)
+        # compare_companies 部分失败（D4）：把被跳过的公司注入一条合成上下文，
+        # 让生成层显式感知"该公司无数据"，避免产出误导性的"双方对比"答案
+        skipped = args.get("_skipped_companies")
+        if skipped:
+            results = list(results) + [{
+                # page 为 None：合成说明不在任何页面上，但 page 键必须存在
+                # （下游 _validate_page_references 用 result['page'] 直接取键，缺键会 KeyError）
+                "page": None,
+                "text": (f"注意：以下公司未在知识库中找到，无数据可供对比："
+                         f"{'、'.join(skipped)}。请仅基于已有公司的数据回答，"
+                         f"并明确说明该公司数据缺失。"),
+                "source": "company_matcher",
+            }]
         _loaded_schemas.pop(spec.name, None)  # Step3：从上下文剔除完整Schema
         pages = [r.get("page") for r in results[:10]]
         tool_trace.append(f"{spec.name} args={args} -> {len(results)} 条段落, 页码 {pages}")
@@ -360,6 +512,8 @@ def _make_nodes(processor, model: str):
         """
         # 延迟导入，避免 app -> src 的加载期依赖
         from src.retrieval_evaluator import evaluate as evaluate_confidence
+        # 共享重试策略模块：最优保留与元数据结构与库级链路同一份代码
+        from src.retry_policy import beats_best_overall, build_round_metadata
 
         results = state.get("results") or []
         contexts = [r["text"] for r in results]
@@ -374,21 +528,18 @@ def _make_nodes(processor, model: str):
               f"completeness={conf.completeness:.2f}")
 
         rounds = [dict(r) for r in (state.get("retry_metadata") or [])]
-        rounds.append({
-            "attempt": attempt,
-            "query": state["question"],
-            "confidence": conf.to_dict(),
-            "critique": conf.critique,
-            "strategy": "",
-            "rationale": "",
-        })
+        # 单轮元数据结构走共享策略模块（与库级链路 retry_metadata 字段一致），
+        # 附带本轮答案的 answer_digest（关键数字集合）供 fidelity 断言比对
+        rounds.append(build_round_metadata(attempt, state["question"],
+                                           conf.to_dict(), conf.critique,
+                                           answer_dict.get("final_answer", "")))
         updates: dict = {
             "attempt": attempt,
             "confidence": conf.to_dict(),
             "retry_metadata": rounds,
         }
-        # 保留历史最优答案（overall 最高的一轮）
-        if conf.overall > float(state.get("best_overall", -1.0)):
+        # 保留历史最优答案（overall 最高的一轮），规则走共享策略模块
+        if beats_best_overall(conf.overall, state.get("best_overall", -1.0)):
             updates["best_answer_dict"] = dict(answer_dict)
             updates["best_confidence"] = conf.to_dict()
             updates["best_overall"] = conf.overall
@@ -421,6 +572,8 @@ def _make_nodes(processor, model: str):
         """
         # 延迟导入，避免 app -> src 的加载期依赖
         from src.query_rewriter import rewrite_query
+        # 共享重试策略模块：改写回填与库级链路同一份代码
+        from src.retry_policy import apply_rewrite_to_round
 
         results = state.get("results") or []
         contexts = [r["text"] for r in results]
@@ -438,8 +591,7 @@ def _make_nodes(processor, model: str):
         # 把改写信息回填到最近一轮元数据（与库级链路 retry_metadata 结构一致）
         rounds = [dict(r) for r in (state.get("retry_metadata") or [])]
         if rounds:
-            rounds[-1]["strategy"] = rewritten.rewrite_strategy
-            rounds[-1]["rationale"] = rewritten.rationale
+            apply_rewrite_to_round(rounds[-1], rewritten.rewrite_strategy, rewritten.rationale)
         return {
             "question": rewritten.rewritten_query,
             # 清空工具调用状态，强制重新选工具/抽参
@@ -459,20 +611,25 @@ def _make_nodes(processor, model: str):
 
         forced_exit 判定：未达阈值且轮数已用尽、且非人工采纳结束。
         """
+        # 延迟导入，避免 app -> src 的加载期依赖
+        # 共享重试策略模块：判定规则与输出信封与库级链路同一份代码
+        from src.retry_policy import (
+            DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_MAX_RETRIES,
+            build_retry_metadata_envelope, is_confidence_passed,
+            is_forced_exit, is_retry_exhausted,
+        )
         answer = dict(state.get("best_answer_dict") or state.get("answer_dict") or {})
         rounds = state.get("retry_metadata") or []
         conf = state.get("confidence") or {}
-        passed = float(conf.get("overall", 0.0)) > float(state.get("confidence_threshold", 0.8))
-        exhausted = int(state.get("attempt", 1)) > int(state.get("max_retries", 2))
-        forced_exit = (not passed) and exhausted and not state.get("human_accepted", False)
+        passed = is_confidence_passed(
+            conf.get("overall", 0.0),
+            state.get("confidence_threshold", DEFAULT_CONFIDENCE_THRESHOLD))
+        exhausted = is_retry_exhausted(
+            state.get("attempt", 1), state.get("max_retries", DEFAULT_MAX_RETRIES))
+        forced_exit = is_forced_exit(passed, exhausted, state.get("human_accepted", False))
         final_conf = state.get("best_confidence") or conf
         answer["confidence"] = final_conf
-        answer["retry_metadata"] = {
-            "rounds": rounds,
-            "forced_exit": forced_exit,
-            "total_attempts": len(rounds),
-            "final_confidence": final_conf,
-        }
+        answer["retry_metadata"] = build_retry_metadata_envelope(rounds, forced_exit, final_conf)
         if forced_exit:
             print(f"[重试循环] 已达最大重试次数 {state.get('max_retries', 2)}，采纳历史最优答案")
         return {"answer_dict": answer, "forced_exit": forced_exit}
@@ -491,10 +648,21 @@ def _route_after_generate(state: AgentState) -> str:
 
 def _route_after_evaluate(state: AgentState) -> str:
     """evaluate 之后：达标或轮数用尽 -> finalize；开启人工裁决 -> human_gate；
-    否则 -> rewrite_query 改写后回到 select_tool 重试。"""
+    否则 -> rewrite_query 改写后回到 select_tool 重试。
+
+    判定规则走共享重试策略模块（src/retry_policy），与库级链路同一份代码。
+    """
+    # 延迟导入，避免 app -> src 的加载期依赖
+    from src.retry_policy import (
+        DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_MAX_RETRIES,
+        is_confidence_passed, is_retry_exhausted,
+    )
     conf = state.get("confidence") or {}
-    passed = float(conf.get("overall", 0.0)) > float(state.get("confidence_threshold", 0.8))
-    exhausted = int(state.get("attempt", 1)) > int(state.get("max_retries", 2))
+    passed = is_confidence_passed(
+        conf.get("overall", 0.0),
+        state.get("confidence_threshold", DEFAULT_CONFIDENCE_THRESHOLD))
+    exhausted = is_retry_exhausted(
+        state.get("attempt", 1), state.get("max_retries", DEFAULT_MAX_RETRIES))
     if passed:
         print(f"[重试循环] 置信度 {conf.get('overall', 0.0):.2f} > 阈值 "
               f"{state.get('confidence_threshold', 0.8)}，停止重试")

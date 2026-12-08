@@ -152,6 +152,8 @@ curl -X POST "http://localhost:8000/chat?stream=false" \
 - **问题**：检索质量差时强行生成，幻觉风险高，用户也无法判断答案可信度。
 - **做法**：评估、改写、裁决均为 StateGraph 图内节点与条件边（`/chat` 服务链路与库级评测链路行为统一）。每轮生成后由评估模型从检索质量、忠实度、完整度三个维度打分并加权为 overall，低于阈值自动改写查询重试，全程保留历史最优答案；`retry_loop.human_review` 开启时低置信度先 `interrupt` 挂起等人工裁决（SSE 推送 `interrupt` 事件，客户端携带 `resume_decision=accept/retry` 重新请求即断点续跑），图状态由共享 checkpointer 按 `session_id` 持久化。
 - **收益**：幻觉率 18% → 7%（口径见下表），且每个答案自带可解释的置信度字段。
+- **证据（两链路行为等价）**：图内评估通道与库级评估通道用确定性桩做组件等价断言（评估/改写调用序列、逐轮元数据、输出信封、双通道 best-answer fidelity 共 23 项）100% 通过（产物见 [data/eval/component_parity.py](scripts/eval/component_parity.py)）。
+- **证据（服务链路端到端 44 题）**：/chat 臂（真实 StateGraph 链路）实测：幻觉率 0%（规则初判 4 例经人工复核改判，均为单位换算 / PDF 表格数字空格分隔等溯源字面盲区，非编造）、误拒答 4 题 ≤ 库级臂 4 题、best-answer fidelity 100%（最终答案关键数字集合与最优轮 answer_digest 全量一致）、旧误拒答 badcase 题 42 转为正常作答、calculator 派生数字 5 题复算一致（产物见 [data/eval/agent_e2e_report.json](data/eval/agent_e2e_report.json) 与复核明细 [data/eval/agent_e2e_review.md](data/eval/agent_e2e_review.md)）。
 
 ## 评测结果
 
@@ -160,6 +162,18 @@ curl -X POST "http://localhost:8000/chat?stream=false" \
 | 累计 Token（30 轮长程对话） | 283366 | 259046 | -8.58% |
 | Top-5 召回率 | 待补充 | 86.7% | — |
 | 幻觉率 | 18% | 7% | -11 pp |
+
+**服务链路端到端验证（产物见 [data/eval/agent_e2e_report.json](data/eval/agent_e2e_report.json) 与复核明细 [data/eval/agent_e2e_review.md](data/eval/agent_e2e_review.md)）**：44 题评测集全量走 `/chat` 真实服务链路（真实 LLM + 真实检索 + StateGraph 图编排，重试回环开启），此前的幻觉率 7% 为库级链路口径，本节为服务链路首次全量实测：
+
+| 门禁 | 结果 | 说明 |
+|---|---|---|
+| 幻觉率 | 0%（判定分母 22 题） | 规则初判 4 例经人工复核改判为有据（单位换算 / PDF 表格数字空格分隔等溯源字面盲区，非编造），改判记录见 [data/eval/hallucination_overrides.json](data/eval/hallucination_overrides.json) |
+| 误拒答数 | 4 题 ≤ 库级臂 4 题 | chat [4,15,24,36] vs 库级 on 臂 [3,7,18,28] |
+| best-answer fidelity | 100% | 最终答案关键数字集合 == 最优轮 answer_digest 全量一致 |
+| 旧误拒答 badcase（题 42） | 转为正常作答 | 数字可溯源 |
+| calculator 派生数字（题 37-41） | 5 题复算一致 | 与 src.calculator 独立复算比对 |
+
+方向性归因（vs 库级 on 臂 30 题可比基线）：一致 23 / 更优 4 / 更差 3（检索随机性差异）/ 无基线 14（题 31-44 尾段库级未覆盖）。配套 human_gate 断点续跑确定性评测 P1/P2 全绿（产物见 [data/eval/human_gate_report.json](data/eval/human_gate_report.json)）。
 
 **RAGAS 回归（最新一轮实测，产物见 [data/eval/benchmark_report.json](data/eval/benchmark_report.json)）**：L1/L2 压缩关闭（baseline）vs 开启（optimized），30 题、每题独立会话、双臂逐题交错执行、判官 gpt-4o-mini（temperature=0，每指标 3 轮取均值）：
 
@@ -192,6 +206,59 @@ curl -X POST "http://localhost:8000/chat?stream=false" \
 - **幻觉率**：开启置信度评估 + 自动重试前后的对比。待补充：幻觉判定方法（人工标注还是 RAGAS faithfulness 阈值反推）与样本数。
 - **回归评测**：自建金融查询评测集 30 条；覆盖比亚迪 / 贵州茅台 / 宁德时代 / 中芯国际年报（含 ground_truth），指标为 faithfulness / answer_relevancy / context_precision / context_recall；判官 gpt-4o-mini（temperature=0，每指标 3 轮取均值），response 口径统一用 answer_statement。
 
+## 评测使用指南（新手入口）
+
+新版评测体系按"四层指标分层"组织，一键入口是 [scripts/eval/suite/run_suite.py](scripts/eval/suite/run_suite.py)：
+
+| 层 | suite | 测什么 | 怎么测 |
+|---|---|---|---|
+| L1 工具层 | `l1_tool` | `select_tool` 意图识别的工具选择准确率 | 只给工具菜单，LLM 选工具，多数票判定 |
+| L2 轨迹层 | `l2_trajectory` | 平均重试轮次 / forced_exit 率 / 重复检索率 | 消费 L3 的 `retry_metadata.rounds`，零 LLM 成本 |
+| L3 端到端 | `l3_e2e` / `l3_recall` / `l3_stability` | 幻觉率 / 误拒答 / fidelity / pass^k；Top-k 召回；长程数字一致性 | 真实链路 + 确定性判分器（数字溯源含单位倍率） |
+| L4 线上 | `l4_online` | 延迟 P50/P95、每题 token 成本 | 拉起本地服务逐题调 `/chat`，解析服务日志 token |
+
+### 一键跑
+
+```bash
+# 前置：已按"快速开始"建库；安装依赖时注意 faiss-cpu 1.9.x 需要 numpy<2（numpy 2.x 会报 _ARRAY_API not found）
+pip install "numpy<2"
+
+# 冒烟（各 suite 小样本快跑，先确认链路全绿）
+python scripts/eval/suite/run_suite.py --smoke
+
+# 全量（44 题，含题 4/15/24 各重跑 5 次的 pass^k；会产生真实 API 费用）
+python scripts/eval/suite/run_suite.py
+
+# 只跑某一层 / 限量采样 / 打标签
+python scripts/eval/suite/run_suite.py --layer L3
+python scripts/eval/suite/run_suite.py --limit 10 --label regression
+
+# 对比两次 run（改代码前后各跑一次，看指标 diff 与门禁红绿变化）
+python scripts/eval/suite/run_suite.py --compare 20261206T1000_full 20261207T1400_full
+```
+
+单个 suite 也可独立跑（如只测端到端）：`python scripts/eval/suite/l3_e2e.py`（支持 `--limit` / `--ids` / `--force-repeat` 等参数，详见各脚本头部说明）。
+
+### 报告在哪、怎么看
+
+```text
+data/eval/reports_v2/
+├── runs/<run_id>/          # 每次运行一个目录：各 suite 的 envelope JSON + dashboard.md
+├── latest/                 # 最新一次 run 的拷贝（稳定查看路径，直接打开这里就行）
+└── compares/               # --compare 产出的跨版本对比（compare.md / compare.json）
+```
+
+- **人读路径**：先看 `latest/dashboard.md`（本次总览：各 suite 门禁红绿 + 关键指标），改代码后跑 `--compare` 看 `compares/compare.md`（指标 diff、绿→红门禁退化高亮、按 scenario 切片定位"哪类任务退化"）。
+- **AI 读路径**：envelope 与 compare 均为结构化 JSON（schema v2.0，含 meta 记录 git_rev / 模型 / 分母口径，跨版本环境不一致会显式告警）；对话中直接说"看最新一次评测"或"对比 run X 和 Y"即可由 AI 读 JSON 完成分析。
+- **门禁语义**：硬门禁（gates 中 `hard=true`）任一失败即该 suite 失败，退出码非 0；`passed=null` 表示"不适用"（如冒烟样本不足挂起），不算失败。
+
+### 评测集与判分器
+
+- 数据集 [data/eval/eval_dataset.json](data/eval/eval_dataset.json)：44 题，每题含 `validator`（判分器名）/ `risk_level` / `must_mention`（必需要点）/ `scenario`（切片字段）/ `repeat_k`（pass^k 重跑次数）标注。
+- 判分器注册表在 [scripts/eval/common/judges.py](scripts/eval/common/judges.py)：确定性检查优先（数字溯源 / 复算 / 误拒答正则 / 必需要点），LLM 判官与人工改判作为链尾可插拔层。
+- 人工改判：规则初判有争议的题写进 [data/eval/hallucination_overrides.json](data/eval/hallucination_overrides.json)（`{"id", "arm", "verdict", "note"}` 格式，`arm` 填 `chat`），下次评测自动生效，优先级高于规则初判。
+- pass^k：题 4/15/24 标注 `repeat_k: 5`，同题重跑 5 次出 `pass_rate`，用于区分"稳定退化"与"随机波动"（冒烟用 `--force-repeat 2` 快速验证该路径）。
+
 ## 目录结构
 
 ```text
@@ -216,8 +283,12 @@ enterprise_rag/
 │   ├── query_rewriter.py         # 低置信度时的查询改写
 │   ├── pdf_mineru.py / pdf_parsing.py / ingestion.py  # 解析与入库
 │   └── prompts.py / text_splitter.py / ...
-├── scripts/eval/                 # RAGAS 评测、A/B 对比、bad case 分析脚本
-├── data/                         # 索引、解析产物、评测数据（运行时生成）
+├── scripts/eval/                 # 评测体系（四层全套）
+│   ├── suite/                    # 一键编排 run_suite.py + L1/L2/L3/L4 各 suite
+│   ├── common/                   # 公共层：数据集加载 / 判分器注册表 / runner / envelope 报告
+│   ├── legacy/                   # 历史实验脚本归档（batch_eval_* / ab_compare 等，只读保留）
+│   └── *.py                      # 既有已验收脚本（agent_e2e_eval / eval_hallucination 等）
+├── data/                         # 索引、解析产物、评测数据（运行时生成；评测报告在 data/eval/reports_v2/）
 ├── docker-compose.yml            # api + worker + redis 三服务编排
 ├── env                           # 环境变量模板（cp env .env）
 └── Dockerfile / requirements.txt
@@ -232,7 +303,7 @@ enterprise_rag/
 5. **未做线上流量验证**：全部指标来自离线评测，真实并发下的表现（吞吐、延迟分布）未测量。
 6. **仅支持 PDF 输入**：Word / HTML / 扫描件等其他格式未适配。
 7. **单一模型供应商**：embedding / LLM / 重排均依赖 AGICTO 平台，未做多 provider 故障切换。
-8. **checkpointer 仅单实例持久化**：图状态用共享 SqliteSaver 落盘 `data/checkpoints.sqlite`，进程重启后断点可恢复，但单 SQLite 文件无法跨进程/跨机共享；多实例部署需替换 PostgresSaver 获得跨进程断点续跑。
+8. **checkpointer 仅单实例持久化**：图状态用共享 SqliteSaver 落盘 `data/checkpoints.sqlite`，进程重启后断点可恢复（human_gate 断点续跑实证：确定性场景 P1 挂起→resume accept、P2 挂起→resume retry 全绿，挂起时 payload 含 query/confidence/attempt/critique/options 且无半截脏答案，产物见 [data/eval/human_gate_report.json](data/eval/human_gate_report.json)），但单 SQLite 文件无法跨进程/跨机共享；多实例部署需替换 PostgresSaver 获得跨进程断点续跑。
 
 ## 许可与引用
 

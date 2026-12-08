@@ -65,7 +65,12 @@ class QuestionsProcessor:
         for result in retrieval_results:
             page_number = result['page']
             text = result['text']
-            context_parts.append(f'Text retrieved from page {page_number}: \n"""\n{text}\n"""')
+            if page_number is None:
+                # 派生计算结果（calculator 等工具）天然无页码，用明确说明替代
+                # 字面 "page None" 占位，避免 prompt 语义噪声
+                context_parts.append(f'计算结果（无页码）: \n"""\n{text}\n"""')
+            else:
+                context_parts.append(f'Text retrieved from page {page_number}: \n"""\n{text}\n"""')
             
         return "\n\n---\n\n".join(context_parts)
 
@@ -280,10 +285,13 @@ class QuestionsProcessor:
                 # 仅正文由全文换为压缩摘要）；不再附带"文档ID/存储路径"提示，
                 # 避免诱导 LLM 尝试回读服务端未注册的 read_file 工具
                 summaries = l1.compress(docs, question=question)
-                context_parts = [
-                    f'Text retrieved from page {r["page"]}: \n"""\n{summary}\n"""'
-                    for r, summary in zip(retrieval_results, summaries)
-                ]
+                context_parts = []
+                for r, summary in zip(retrieval_results, summaries):
+                    if r["page"] is None:
+                        # 派生计算结果无页码：与 _format_retrieval_results 的口径一致
+                        context_parts.append(f'计算结果（无页码）: \n"""\n{summary}\n"""')
+                    else:
+                        context_parts.append(f'Text retrieved from page {r["page"]}: \n"""\n{summary}\n"""')
                 rag_context = "\n\n---\n\n".join(context_parts)
             else:
                 rag_context = self._format_retrieval_results(retrieval_results)
@@ -316,6 +324,11 @@ class QuestionsProcessor:
             pages = answer_dict.get("relevant_pages", [])
             if isinstance(pages, list) and retrieval_results:
                 validated_pages = self._validate_page_references(pages, retrieval_results)
+            elif retrieval_results is not None:
+                # 空检索结果（如 table_query 空命中返回 []）：无任何页码证据，
+                # 清空 LLM 声称的页码，避免无校验透传幻觉页码；
+                # retrieval_results=None 的纯文本链路维持原有跳过校验行为不变
+                validated_pages = []
             else:
                 # 无检索结果时无法校验，直接保留 LLM 声称的页码
                 validated_pages = pages if isinstance(pages, list) else []

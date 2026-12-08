@@ -128,19 +128,20 @@
   </div>
 
   <div id="main">
-    <!-- 左侧：PDF 上传入库 -->
+    <!-- 左侧：PDF 上传入库（反显确认流：上传后系统自动识别公司名，用户确认后入库） -->
     <div id="side">
       <h2 class="panel-title">上传 PDF 研报</h2>
       <div class="field">
-        <label for="upload-company">公司名（2-50 字，必填）</label>
-        <input type="text" id="upload-company" placeholder="兴业银行" />
+        <label for="upload-company">公司名（可选，留空则自动识别）</label>
+        <input type="text" id="upload-company" placeholder="兴业银行（可留空）" />
       </div>
       <div class="field">
         <label for="upload-file">PDF 文件</label>
         <input type="file" id="upload-file" accept=".pdf" />
         <div class="file-name" id="upload-file-name"></div>
       </div>
-      <button class="btn-primary" id="btn-upload">上传并入库</button>
+      <button class="btn-primary" id="btn-upload">上传 PDF</button>
+      <div id="upload-confirm" style="display:none"></div>
       <div class="upload-status" id="upload-status"></div>
     </div>
 
@@ -182,6 +183,7 @@
     const uploadFile = document.getElementById("upload-file");
     const uploadFileName = document.getElementById("upload-file-name");
     const uploadStatus = document.getElementById("upload-status");
+    const uploadConfirm = document.getElementById("upload-confirm");
     const btnSend = document.getElementById("btn-send");
     const btnUpload = document.getElementById("btn-upload");
     const btnReset = document.getElementById("btn-reset");
@@ -229,14 +231,142 @@
       bubble.appendChild(wrap);
       return content;
     }
-
-    // ===== 上传 + 入库进度轮询 =====
-    async function uploadPdf() {
-      const company = uploadCompany.value.trim();
-      if (company.length < 2 || company.length > 50) {
-        showUploadStatus("failure", "公司名长度需在 2-50 字之间");
-        return;
+    // 工具：渲染单条引用为可读文本
+    // 后端 references 每项形如 {pdf_file_name, page_index}，直接 join 会显示为 [object Object]
+    function formatReference(r) {
+      if (r && typeof r === "object") {
+        const file = r.pdf_file_name || "未知文档";
+        const page = (r.page_index !== undefined && r.page_index !== null) ? r.page_index : "?";
+        return file + " 第" + page + "页";
       }
+      return String(r);
+    }
+
+    // ===== 上传 + 反显确认 + 入库进度轮询 =====
+    // 确认流：上传 -> 系统抽取公司名候选反显 -> 用户确认 -> 入库
+    // 冲突反问：手输名与已有公司相似时后端返回 409 + conflict_with，用户确认后 force 关联
+    let currentUpload = null; // {upload_id, file_name, candidates, full_name, short_name, stock_code}
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function renderConfirmCard() {
+      const box = uploadConfirm;
+      box.style.display = "block";
+      box.innerHTML = "";
+      const cands = currentUpload.candidates || [];
+      const title = document.createElement("div");
+      title.style.cssText = "font-size:13px;color:#3b3f45;margin-bottom:6px;font-weight:600";
+      title.textContent = cands.length ? "识别到以下公司，请确认：" : "未能自动识别公司名，请手动输入：";
+      box.appendChild(title);
+
+      const list = document.createElement("div");
+      cands.forEach((c, i) => {
+        const row = document.createElement("label");
+        row.style.cssText = "display:flex;align-items:center;gap:6px;margin:4px 0;cursor:pointer";
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = "confirm-candidate";
+        radio.value = c.company_name;
+        // 单候选且高置信时默认选中（一键确认）；多候选时默认选中最高分
+        radio.checked = i === 0;
+        const span = document.createElement("span");
+        span.textContent = c.company_name + (c.score ? "（置信度 " + c.score + "）" : "");
+        row.appendChild(radio); row.appendChild(span);
+        list.appendChild(row);
+      });
+      box.appendChild(list);
+
+      // "都不是，手动填写"选项
+      const manualRow = document.createElement("label");
+      manualRow.style.cssText = "display:flex;align-items:center;gap:6px;margin:4px 0;cursor:pointer";
+      const manualRadio = document.createElement("input");
+      manualRadio.type = "radio";
+      manualRadio.name = "confirm-candidate";
+      manualRadio.value = "__manual__";
+      const manualSpan = document.createElement("span");
+      manualSpan.textContent = "都不是，手动填写：";
+      const manualInput = document.createElement("input");
+      manualInput.type = "text";
+      manualInput.id = "confirm-manual-input";
+      manualInput.placeholder = "公司名（2-50 字）";
+      manualInput.maxLength = 50;
+      manualInput.style.cssText = "flex:1;padding:4px 8px;border:1px solid #d5d7de;border-radius:4px";
+      manualInput.addEventListener("focus", () => { manualRadio.checked = true; });
+      manualRow.appendChild(manualRadio); manualRow.appendChild(manualSpan); manualRow.appendChild(manualInput);
+      box.appendChild(manualRow);
+
+      const btnConfirm = document.createElement("button");
+      btnConfirm.className = "btn-primary";
+      btnConfirm.textContent = "确认并入库";
+      btnConfirm.style.cssText = "margin-top:8px;width:100%";
+      btnConfirm.addEventListener("click", () => submitConfirm(false, null));
+      box.appendChild(btnConfirm);
+    }
+
+    function collectConfirmChoice() {
+      const radios = uploadConfirm.querySelectorAll('input[name="confirm-candidate"]');
+      let choice = null, manual = false;
+      radios.forEach(r => { if (r.checked) { choice = r.value; manual = (r.value === "__manual__"); } });
+      if (manual) {
+        const input = uploadConfirm.querySelector("#confirm-manual-input");
+        const v = (input ? input.value : "").trim();
+        if (v.length < 2 || v.length > 50) {
+          showUploadStatus("failure", "请填写公司名（2-50 字）");
+          return null;
+        }
+        return v;
+      }
+      return choice;
+    }
+
+    async function submitConfirm(force, forceName) {
+      const company = force ? forceName : collectConfirmChoice();
+      if (!company) return;
+      btnUpload.disabled = true;
+      showUploadStatus("pending", "正在确认并提交入库...");
+      try {
+        const resp = await fetch("/upload/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            upload_id: currentUpload.upload_id,
+            company_name: company,
+            full_name: currentUpload.full_name && company !== currentUpload.full_name ? currentUpload.full_name : null,
+            force: force,
+          }),
+        });
+        const data = await resp.json();
+        if (resp.status === 409 && data.detail && data.detail.conflict_with) {
+          // 冲突反问：手输名与已有公司相似，询问是否关联已有条目
+          const existing = data.detail.conflict_with;
+          if (confirm("公司名与已有条目相似，是否关联已有公司「" + existing + "」？（确定=关联已有条目，取消=返回修改）")) {
+            await submitConfirm(true, existing);
+          } else {
+            showUploadStatus("failure", "已取消确认，可修改公司名后重新确认");
+          }
+          return;
+        }
+        if (!resp.ok) {
+          showUploadStatus("failure", "确认失败：" + resp.status + " " + JSON.stringify(data.detail || data));
+          return;
+        }
+        // 确认成功：收起卡片，进入既有入库进度轮询
+        uploadConfirm.style.display = "none";
+        uploadConfirm.innerHTML = "";
+        currentUpload = null;
+        uploadCompany.value = company;
+        showUploadStatus("pending", "已确认公司：" + company + "，任务 ID：" + data.task_id + "，正在入库...");
+        pollTaskStatus(data.task_id, Date.now() + 10 * 60 * 1000);
+      } catch (e) {
+        showUploadStatus("failure", "网络错误：" + e.message);
+      } finally {
+        btnUpload.disabled = false;
+      }
+    }
+
+    async function uploadPdf() {
       if (!uploadFile.files || !uploadFile.files[0]) {
         showUploadStatus("failure", "请选择 PDF 文件");
         return;
@@ -248,10 +378,14 @@
       }
       const formData = new FormData();
       formData.append("file", file);
-      formData.append("company_name", company);
+      // 前端固定走反显确认流（skip_confirm=false）；公司名输入框仅作为抽取参考
+      formData.append("skip_confirm", "false");
+      const hint = uploadCompany.value.trim();
+      if (hint) formData.append("company_name", hint);
 
       btnUpload.disabled = true;
-      showUploadStatus("pending", "上传中...");
+      uploadConfirm.style.display = "none";
+      showUploadStatus("pending", "上传中，正在识别公司名...");
       try {
         const resp = await fetch("/upload", { method: "POST", body: formData });
         if (!resp.ok) {
@@ -260,9 +394,13 @@
           return;
         }
         const data = await resp.json();
-        showUploadStatus("pending", "已受理，任务 ID：" + data.task_id + "，正在入库...");
-        // 轮询任务状态，每 2 秒查询一次，最长 10 分钟退出
-        pollTaskStatus(data.task_id, Date.now() + 10 * 60 * 1000);
+        if (data.status !== "pending_confirmation") {
+          showUploadStatus("failure", "接口返回异常：" + JSON.stringify(data));
+          return;
+        }
+        currentUpload = data;
+        showUploadStatus("pending", "已接收文件：" + data.file_name + "，等待确认公司名");
+        renderConfirmCard();
       } catch (e) {
         showUploadStatus("failure", "网络错误：" + e.message);
       } finally {
@@ -463,7 +601,7 @@
           break;
         }
         case "done": {
-          // 完成：补全元数据（引用 / 置信度 / 耗时 / 工具轨迹）
+          // 完成：补全元数据（引用片段 / 耗时；置信度与工具轨迹仅落库供审计，不在前端展示）
           answer.classList.remove("pending");
           if (!state.metaBlock) {
             state.metaBlock = document.createElement("div");
@@ -474,37 +612,24 @@
             bubble.appendChild(state.metaBlock);
           }
           const meta = state.metaBlock;
-          const conf = data.confidence || {};
-          const confLine = document.createElement("div");
-          confLine.className = "meta-line";
-          confLine.innerHTML = "<strong>置信度</strong> overall=" + (conf.overall ?? "-") +
-            " | retrieval=" + (conf.retrieval_confidence ?? "-") +
-            " | faithfulness=" + (conf.faithfulness ?? "-") +
-            " | completeness=" + (conf.completeness ?? "-");
-          meta.appendChild(confLine);
 
           const elapsed = document.createElement("div");
           elapsed.className = "meta-line";
           elapsed.innerHTML = "<strong>耗时</strong> " + (data.elapsed_seconds ?? "-") + " s";
           meta.appendChild(elapsed);
 
-          if (data.relevant_pages && data.relevant_pages.length) {
-            const pages = document.createElement("div");
-            pages.className = "meta-line";
-            pages.innerHTML = "<strong>引用页码</strong> " + data.relevant_pages.join(", ");
-            meta.appendChild(pages);
-          }
           if (data.references && data.references.length) {
             const refs = document.createElement("div");
             refs.className = "meta-line";
-            refs.innerHTML = "<strong>引用片段</strong>\n" + data.references.join("\n---\n");
+            const label = document.createElement("strong");
+            label.textContent = "引用片段";
+            refs.appendChild(label);
+            for (const r of data.references) {
+              const line = document.createElement("div");
+              line.textContent = "· " + formatReference(r);
+              refs.appendChild(line);
+            }
             meta.appendChild(refs);
-          }
-          if (data.tool_trace && data.tool_trace.length) {
-            const tools = document.createElement("div");
-            tools.className = "meta-line";
-            tools.innerHTML = "<strong>工具轨迹</strong> " + data.tool_trace.map(t => t.name || JSON.stringify(t)).join(", ");
-            meta.appendChild(tools);
           }
           if (data.forced_exit) {
             const fe = document.createElement("div");
@@ -554,30 +679,30 @@
             appendCollapsible(bubble, "分步推理 / 摘要",
               (r.step_by_step_analysis || "") + "\n\n[摘要] " + (r.reasoning_summary || ""));
           }
-          // 元数据折叠
-          const conf = r.confidence || {};
-          if (conf.overall !== undefined || r.elapsed_seconds || (r.relevant_pages && r.relevant_pages.length)) {
+          // 元数据折叠（与 done 事件展示口径一致：引用片段 / 耗时）
+          if (r.elapsed_seconds || (r.references && r.references.length)) {
             const meta = document.createElement("div");
             meta.className = "collapsible meta-block";
             const summary = document.createElement("summary");
             summary.textContent = "元数据 / 引用";
             meta.appendChild(summary);
-            if (conf.overall !== undefined) {
-              const line = document.createElement("div");
-              line.className = "meta-line";
-              line.innerHTML = "<strong>置信度</strong> overall=" + conf.overall;
-              meta.appendChild(line);
-            }
             if (r.elapsed_seconds) {
               const line = document.createElement("div");
               line.className = "meta-line";
               line.innerHTML = "<strong>耗时</strong> " + r.elapsed_seconds + " s";
               meta.appendChild(line);
             }
-            if (r.relevant_pages && r.relevant_pages.length) {
+            if (r.references && r.references.length) {
               const line = document.createElement("div");
               line.className = "meta-line";
-              line.innerHTML = "<strong>引用页码</strong> " + r.relevant_pages.join(", ");
+              const label = document.createElement("strong");
+              label.textContent = "引用片段";
+              line.appendChild(label);
+              for (const ref of r.references) {
+                const item = document.createElement("div");
+                item.textContent = "· " + formatReference(ref);
+                line.appendChild(item);
+              }
               meta.appendChild(line);
             }
             bubble.appendChild(meta);
