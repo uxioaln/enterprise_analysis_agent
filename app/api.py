@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from app.celery_app import celery_app
+from app.agent import InterruptStateError
 from app.schemas import (
     ChatRequest,
     ChatResponse,
@@ -354,11 +355,16 @@ async def chat(
     if not stream:
         # 非流式：同步获取完整答案后一次性返回标准 JSON（ChatResponse 模型）
         t0 = time.time()
-        answer_dict = await service.answer_question(
-            body.question,
-            session_id=body.session_id,
-            resume_decision=body.resume_decision,
-        )
+        try:
+            answer_dict = await service.answer_question(
+                body.question,
+                session_id=body.session_id,
+                resume_decision=body.resume_decision,
+            )
+        except InterruptStateError as e:
+            # 人机中断状态防护（挂起/裁决状态不匹配）：以 409 返回可读错误；
+            # 业务参数校验的 ValueError 不在捕获范围，保持原有 500 语义不混入 409
+            raise HTTPException(status_code=409, detail=str(e))
         elapsed = time.time() - t0
         # 人机 interrupt 挂起：图已落断点，直接返回 interrupt 负载，不写会话历史；
         # 客户端携带 resume_decision 重新请求即可从断点恢复

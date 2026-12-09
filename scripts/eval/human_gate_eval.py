@@ -43,6 +43,7 @@ os.environ.setdefault("CHECKPOINTER_BACKEND", "memory")
 
 import src.retrieval_evaluator as retrieval_evaluator  # noqa: E402
 import src.query_rewriter as query_rewriter  # noqa: E402
+import src.company_matcher as company_matcher  # noqa: E402
 
 REPORT_PATH = PROJECT_ROOT / "data" / "eval" / "human_gate_report.json"
 
@@ -66,6 +67,8 @@ class _FakeProcessor:
     def __init__(self):
         self.openai_processor = _FakeLLM()
         self.gen_calls = 0
+        # load_schema 归一化会读取 processor.documents_dir（传给 match_company 桩，不实际使用）
+        self.documents_dir = None
 
     def _retrieve_for_company(self, company_name, query):
         return [{"text": f"兴业银行2024年不良贷款率为1.07%（查询：{query}）", "page": 57}]
@@ -112,10 +115,17 @@ def _fake_rewrite(original_query, current_query, critique,
     )
 
 
+def _fake_match_company(documents_dir, company_name: str):
+    """桩：公司名固定 L0 精确匹配回传，不依赖分块库目录（_FakeProcessor 无 documents_dir）。"""
+    return company_matcher.CompanyMatch(
+        name=company_name, method="L0-exact", score=1.0)
+
+
 def _install_stubs():
     """打桩：patch 模块属性（图节点延迟导入，patch 即生效）。"""
     retrieval_evaluator.evaluate = _fake_evaluate
     query_rewriter.rewrite_query = _fake_rewrite
+    company_matcher.match_company = _fake_match_company
 
 
 # ── 断言收集 ──

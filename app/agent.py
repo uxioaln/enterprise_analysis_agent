@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from dataclasses import dataclass
 from typing import TypedDict
 
@@ -722,6 +723,30 @@ def get_shared_checkpointer():
     return _SHARED_CHECKPOINTER
 
 
+# ── 人机中断状态防护：专用异常与会话级互斥 ──
+
+class InterruptStateError(Exception):
+    """人机中断状态防护错误（挂起/裁决状态不匹配）。
+
+    与业务参数校验的 ValueError 区分开：api 层据此返回 409，
+    SSE 层据此透传原文提示，不套“推理失败:”前缀。
+    """
+
+_SESSION_LOCKS: dict[str, threading.Lock] = {}
+_SESSION_LOCKS_GUARD = threading.Lock()
+
+
+def _get_session_lock(session_id: str) -> threading.Lock:
+    """按 session_id 获取互斥锁：串行化同一会话的图调用（状态检查与 invoke），
+    消除 get_state 检查与 graph.invoke 之间被并发请求穿透的竞态窗口。"""
+    with _SESSION_LOCKS_GUARD:
+        lock = _SESSION_LOCKS.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _SESSION_LOCKS[session_id] = lock
+        return lock
+
+
 def build_agent_graph(processor, model: str = "qwen-plus",
                       checkpointer=None) -> CompiledStateGraph:
     """构建 LangGraph StateGraph。
@@ -806,40 +831,60 @@ class ToolAgent:
         """
         config = {"configurable": {"thread_id": session_id or "default"}}
 
-        if resume is not None:
-            # 断点续跑：从 checkpoint 恢复，human_gate 节点的 interrupt 返回裁决值
-            final_state = self.graph.invoke(Command(resume=resume), config=config)
-        else:
-            retry_cfg = retry_config or {}
-            initial_state: AgentState = {
-                "question": question,
-                "kind": kind,
-                "history": history,
-                "tool_name": None,
-                "spec": None,
-                "args": None,
-                "results": None,
-                "answer_dict": None,
-                "tool_trace": [],
-                "error": None,
-                # 重试回环初始状态
-                "original_question": question,
-                "enable_retry": bool(retry_cfg.get("enable", False)),
-                "max_retries": int(retry_cfg.get("max_retries", 2)),
-                "confidence_threshold": float(retry_cfg.get("threshold", 0.8)),
-                "retry_eval_model": retry_cfg.get("eval_model", "qwen-plus"),
-                "retry_rewrite_model": retry_cfg.get("rewrite_model", "qwen-plus"),
-                "human_review": bool(retry_cfg.get("human_review", False)),
-                "human_accepted": False,
-                "attempt": 0,
-                "confidence": None,
-                "retry_metadata": [],
-                "best_answer_dict": None,
-                "best_confidence": None,
-                "best_overall": -1.0,
-                "forced_exit": False,
-            }
-            final_state = self.graph.invoke(initial_state, config=config)
+        # 人机中断状态防护：进入图之前先核对 thread 的挂起状态，堵住两类静默失败：
+        #   1) 挂起未裁决时又收到普通请求 -> 图会整链重跑并覆盖旧挂起（裁决上下文丢失）；
+        #   2) 无挂起时收到 resume -> 裁决值被静默吞掉并返回旧答案，造成无声失败。
+        # 判定依据：真实 interrupt 挂起的快照 interrupts 非空。注意不能用 next 判定——
+        # 节点异常半程停摆的 thread 同样 next 非空，普通请求应保留整图重跑自愈行为。
+        # 会话级互斥锁串行化"检查 + invoke"，避免并发请求在检查与执行之间穿透防护。
+        with _get_session_lock(session_id or "default"):
+            snapshot = self.graph.get_state(config)
+            pending = bool(snapshot.interrupts) if snapshot is not None else False
+            if pending and resume is None:
+                raise InterruptStateError(
+                    "当前会话存在待人工裁决的挂起，请先携带 resume_decision"
+                    "（accept/retry）完成裁决后再继续提问"
+                )
+            if not pending and resume is not None:
+                raise InterruptStateError(
+                    "当前会话不存在待裁决的挂起，请勿携带 resume_decision"
+                    "（裁决已完成或该会话从未发起）"
+                )
+
+            if resume is not None:
+                # 断点续跑：从 checkpoint 恢复，human_gate 节点的 interrupt 返回裁决值
+                final_state = self.graph.invoke(Command(resume=resume), config=config)
+            else:
+                retry_cfg = retry_config or {}
+                initial_state: AgentState = {
+                    "question": question,
+                    "kind": kind,
+                    "history": history,
+                    "tool_name": None,
+                    "spec": None,
+                    "args": None,
+                    "results": None,
+                    "answer_dict": None,
+                    "tool_trace": [],
+                    "error": None,
+                    # 重试回环初始状态
+                    "original_question": question,
+                    "enable_retry": bool(retry_cfg.get("enable", False)),
+                    "max_retries": int(retry_cfg.get("max_retries", 2)),
+                    "confidence_threshold": float(retry_cfg.get("threshold", 0.8)),
+                    "retry_eval_model": retry_cfg.get("eval_model", "qwen-plus"),
+                    "retry_rewrite_model": retry_cfg.get("rewrite_model", "qwen-plus"),
+                    "human_review": bool(retry_cfg.get("human_review", False)),
+                    "human_accepted": False,
+                    "attempt": 0,
+                    "confidence": None,
+                    "retry_metadata": [],
+                    "best_answer_dict": None,
+                    "best_confidence": None,
+                    "best_overall": -1.0,
+                    "forced_exit": False,
+                }
+                final_state = self.graph.invoke(initial_state, config=config)
 
         # 人机 interrupt 挂起：invoke 提前返回且带 __interrupt__，
         # 上游据此向客户端推送 interrupt 事件，等待携带裁决的 resume 请求

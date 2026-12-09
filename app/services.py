@@ -19,6 +19,7 @@ from openai import AsyncOpenAI, APIConnectionError, APITimeoutError, RateLimitEr
 
 from src.ingestion import VectorDBIngestor
 from src.pipeline import Pipeline
+from app.agent import InterruptStateError
 
 logger = logging.getLogger(__name__)
 
@@ -485,6 +486,11 @@ async def process_chat(
         return
     except (APITimeoutError, APIConnectionError):
         yield format_sse("error", {"type": "timeout", "message": "模型服务响应超时，请重试"})
+        return
+    except InterruptStateError as e:
+        # 人机中断状态防护（挂起/裁决状态不匹配）：透传原文提示，
+        # 不套“推理失败:”前缀（前端对未知 type 直接展示 message）
+        yield format_sse("error", {"type": "interrupt_state", "message": str(e)})
         return
     except Exception as e:
         # 业务异常：检索不到文档、FAISS 索引未找到等，向客户端暴露可读信息
