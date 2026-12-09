@@ -103,6 +103,9 @@ class RetryLoopConfig:
     eval_model: str = "qwen3.8-max"
     rewrite_model: str = "qwen3.8-max"
     human_review: bool = False
+    # 人工裁决挂起的孤儿兜底超时（秒，默认 30 分钟）：超过后挂起视为放弃，
+    # 普通请求放行整图重跑自愈，resume 拒绝提示重新提问；<=0 表示禁用超时
+    human_review_timeout_seconds: float = 1800
 
 
 @dataclass(frozen=True, slots=True)

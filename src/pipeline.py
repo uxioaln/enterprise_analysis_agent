@@ -615,6 +615,7 @@ class Pipeline:
             "eval_model": rl.eval_model,
             "rewrite_model": rl.rewrite_model,
             "human_review": rl.human_review,
+            "human_review_timeout_seconds": rl.human_review_timeout_seconds,
         }
         answer_dict, _contexts = agent.answer(
             question, kind, history=history,

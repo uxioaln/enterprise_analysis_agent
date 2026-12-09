@@ -43,7 +43,8 @@
     "threshold": 0.8,
     "eval_model": "qwen3.8-max",
     "rewrite_model": "qwen3.8-max",
-    "human_review": false
+    "human_review": false,
+    "human_review_timeout_seconds": 1800
   },
   "context_compression": {
     "enable_l1": false,

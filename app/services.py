@@ -19,7 +19,7 @@ from openai import AsyncOpenAI, APIConnectionError, APITimeoutError, RateLimitEr
 
 from src.ingestion import VectorDBIngestor
 from src.pipeline import Pipeline
-from app.agent import InterruptStateError
+from app.agent import InterruptStateError, ResumeTokenError, consume_resume_token
 
 logger = logging.getLogger(__name__)
 
@@ -90,13 +90,21 @@ class PipelineService:
     def answer_question_sync(self, question: str, kind: str = "string",
                              history: list[dict] | None = None,
                              session_id: str | None = None,
-                             resume_decision: str | None = None) -> dict:
+                             resume_decision: str | None = None,
+                             resume_token: str | None = None) -> dict:
         """同步调用 Pipeline 单问推理，返回结构化答案（在线程池中执行）。
         history 为前序多轮问答记录，透传给 Pipeline.answer_single_question，
         使本轮推理能感知上一轮交互。
         session_id 作为图内 checkpointer 的 thread_id；resume_decision 非 None 时
         从人机 interrupt 断点恢复执行（accept=采纳结束，retry=继续改写重试）。
+        resume_token 为挂起时下发的一次性裁决 token：流式/非流式两分支的
+        共同必经点在此做归属校验（防仅凭 session_id 越权裁决他人挂起），
+        校验通过即消费（一次性），失败抛 ResumeTokenError（api 层 403）。
         """
+        if resume_decision is not None and not consume_resume_token(
+                session_id or "default", resume_token):
+            raise ResumeTokenError(
+                "resume_token 缺失或校验失败（已被消费或不属于当前会话），拒绝执行裁决")
         return self.pipeline.answer_single_question(
             question, kind=kind, history=history,
             session_id=session_id, resume=resume_decision,
@@ -105,15 +113,18 @@ class PipelineService:
     async def answer_question(self, question: str, kind: str = "string",
                               history: list[dict] | None = None,
                               session_id: str | None = None,
-                              resume_decision: str | None = None) -> dict:
+                              resume_decision: str | None = None,
+                              resume_token: str | None = None) -> dict:
         """异步包装：把同步的 Pipeline 推理放到线程池，避免阻塞事件循环。
         history 透传给同步实现，用于多轮上下文保持；
-        session_id / resume_decision 透传用于 checkpointer 断点续跑与人机中断恢复。
+        session_id / resume_decision / resume_token 透传用于 checkpointer
+        断点续跑、人机中断恢复与裁决 token 归属校验。
         """
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None, lambda: self.answer_question_sync(
-                question, kind, history, session_id, resume_decision
+                question, kind, history, session_id,
+                resume_decision, resume_token
             )
         )
 
@@ -361,6 +372,7 @@ async def process_chat(
     question: str,
     request: Request | None = None,
     resume_decision: str | None = None,
+    resume_token: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """核心流式问答：异步生成器，逐块 yield SSE 消息。
 
@@ -473,6 +485,7 @@ async def process_chat(
             service.answer_question(
                 question, history=history,
                 session_id=session_id, resume_decision=resume_decision,
+                resume_token=resume_token,
             ),
             timeout=remaining,
         )
@@ -491,6 +504,10 @@ async def process_chat(
         # 人机中断状态防护（挂起/裁决状态不匹配）：透传原文提示，
         # 不套“推理失败:”前缀（前端对未知 type 直接展示 message）
         yield format_sse("error", {"type": "interrupt_state", "message": str(e)})
+        return
+    except ResumeTokenError as e:
+        # 裁决 token 归属校验失败：透传原文提示（前端直接展示 message）
+        yield format_sse("error", {"type": "resume_token", "message": str(e)})
         return
     except Exception as e:
         # 业务异常：检索不到文档、FAISS 索引未找到等，向客户端暴露可读信息

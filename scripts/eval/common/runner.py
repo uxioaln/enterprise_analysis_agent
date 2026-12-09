@@ -13,11 +13,13 @@ repeat_k 语义（pass^k）：dataset 标注 repeat_k>0 的题连续执行 k 次
 import time
 
 
-def chat_answer(pipeline, question: str, kind: str, session_id: str):
+def chat_answer(pipeline, question: str, kind: str, session_id: str,
+                resume: str | None = None):
     """复刻 Pipeline.answer_with_tools 的调用序列（原 agent_e2e_eval._chat_answer）。
 
     与 /chat 链路同源：processor 构造、ToolAgent 图、retry_config 读取方式
     均与 src/pipeline.py 的 answer_with_tools 一致（含 get_config().retry_loop）。
+    resume 非 None 时为 human_review 挂起后的断点恢复（评测端自动裁决注入）。
     """
     from app.agent import ToolAgent
     from app.config import get_config
@@ -32,9 +34,22 @@ def chat_answer(pipeline, question: str, kind: str, session_id: str):
         "eval_model": rl.eval_model,
         "rewrite_model": rl.rewrite_model,
         "human_review": rl.human_review,
+        "human_review_timeout_seconds": rl.human_review_timeout_seconds,
     }
     return agent.answer(question, kind, session_id=session_id,
-                        retry_config=retry_config)
+                        resume=resume, retry_config=retry_config)
+
+
+def _auto_adjudicate(item_id: int, interrupt_round: int) -> str:
+    """human_review 开启时的自动裁决桩（评测无人工介入，必须注入）。
+
+    混合策略：首次挂起按题 id 奇偶分配（偶数 accept / 奇数 retry），
+    使一次批量评测同时覆盖两条裁决路径；retry 后再次挂起统一 accept
+    （保证评测终止，模拟人工"再给一次机会后采纳"的常见行为）。
+    """
+    if interrupt_round == 1 and item_id % 2 == 1:
+        return "retry"
+    return "accept"
 
 
 def run_one(pipeline, item: dict, chat_question: str, session_id: str) -> dict:
@@ -42,6 +57,9 @@ def run_one(pipeline, item: dict, chat_question: str, session_id: str) -> dict:
 
     record 保留原始 question 与归一化后的 chat_question，含 answer/contexts/
     confidence/retry_metadata/tool_trace，失败记 error 与 traceback。
+    human_review 开启时挂起由自动裁决桩恢复（混合策略，轨迹记入
+    record["human_gate"]：挂起次数/逐次裁决/是否超时），供报告统计
+    挂起率与裁决分布。
     """
     record = {
         "id": item["id"],
@@ -55,9 +73,24 @@ def run_one(pipeline, item: dict, chat_question: str, session_id: str) -> dict:
         try:
             answer_dict, contexts = chat_answer(
                 pipeline, chat_question, record["kind"], session_id=session_id)
-            if answer_dict.get("interrupted"):
-                # human_review 关闭时不应出现；出现即链路异常，按失败记录
-                raise RuntimeError(f"意外 interrupt: {answer_dict.get('interrupt')}")
+            # human_review 开启：挂起为预期行为，注入自动裁决桩直至完成；
+            # 关闭时挂起即链路异常，仍按失败记录
+            human_gate = {"suspended": False, "decisions": []}
+            interrupt_round = 0
+            while answer_dict.get("interrupted"):
+                interrupt_round += 1
+                if interrupt_round > 5:
+                    # 保险上限：多轮 retry 挂起不收敛（理论不超 max_retries）
+                    raise RuntimeError("自动裁决后仍反复挂起，超出保险上限")
+                decision = _auto_adjudicate(item["id"], interrupt_round)
+                human_gate["suspended"] = True
+                human_gate["decisions"].append(decision)
+                answer_dict, contexts = chat_answer(
+                    pipeline, chat_question, record["kind"],
+                    session_id=session_id, resume=decision)
+            if human_gate["suspended"]:
+                human_gate["attempts"] = interrupt_round
+                record["human_gate"] = human_gate
             record["answer"] = str(answer_dict.get("final_answer", ""))
             record["contexts"] = contexts
             record["relevant_pages"] = answer_dict.get("relevant_pages", [])

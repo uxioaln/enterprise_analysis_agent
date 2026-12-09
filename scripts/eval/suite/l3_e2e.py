@@ -107,6 +107,8 @@ def _judge_record(item: dict, record: dict, overrides: dict) -> dict:
         "answer": record.get("answer", ""),
         "trace": _trace_of(record),
         "duration_s": record.get("duration_s"),
+        # 透传自动裁决轨迹（human_review 开启时 run_one 记录），供统计与落盘
+        **({"human_gate": record["human_gate"]} if record.get("human_gate") else {}),
     }
 
 
@@ -147,9 +149,13 @@ def run(limit: int = 0, ids: list[int] | None = None, force_repeat: int = 0,
     asyncio.run(load_config())
     rl = get_config().retry_loop
     assert rl.enable, "重试回环未开启（KB_RETRY_LOOP__ENABLE 未生效）"
-    assert not rl.human_review, "人工裁决必须关闭（human_review=True 会挂起中断批量评测）"
+    if rl.human_review:
+        # 人工裁决开启：评测无人工介入，common/runner 已注入自动裁决桩
+        # （混合策略：首挂按题 id 奇偶 accept/retry，再挂统一 accept），
+        # 挂起/恢复轨迹记入 record["human_gate"] 供报告统计
+        print("[l3_e2e] human_review=true：自动裁决桩生效（混合 accept/retry）")
     print(f"[l3_e2e] retry_loop: enable={rl.enable}, max_retries={rl.max_retries}, "
-          f"threshold={rl.threshold}")
+          f"threshold={rl.threshold}, human_review={rl.human_review}")
 
     items = load_dataset(limit=limit, ids=ids)
     for w in check_annotations(items):
@@ -183,6 +189,20 @@ def run(limit: int = 0, ids: list[int] | None = None, force_repeat: int = 0,
                         and any(j.get("name") == "recalc" and j["passed"] is False
                                 for j in r["judges"])})
     task_success = [r for r in rows if _task_success(r)]
+
+    # ── human_gate 自动裁决统计（human_review 开启时的挂起/恢复行为）──
+    # 挂起率、裁决分布（accept/retry）、多轮挂起（retry 后再挂起）计数
+    hg_primary = [r for r in primary if r.get("human_gate")]
+    hg_decisions = [d for r in hg_primary for d in r["human_gate"].get("decisions", [])]
+    human_gate_stats = {
+        "human_review": rl.human_review,
+        "suspended_records": len(hg_primary),
+        "suspended_rate": round(len(hg_primary) / len(primary), 4) if primary else 0.0,
+        "decision_counts": {"accept": hg_decisions.count("accept"),
+                            "retry": hg_decisions.count("retry")},
+        "multi_round_records": sum(1 for r in hg_primary
+                                   if r["human_gate"].get("attempts", 1) > 1),
+    }
 
     # pass^k：repeat_k>0 的题按全部次跑的成功率
     passk: dict[int, dict] = {}
@@ -283,12 +303,18 @@ def run(limit: int = 0, ids: list[int] | None = None, force_repeat: int = 0,
                 "needs_review_count": counts.get("needs_review", 0),
                 "fidelity_fail_count": len(fidelity_fail),
                 "passk": passk,
+                "human_gate": human_gate_stats,
             }
         },
         "records": [
-            {k: r[k] for k in ("id", "repeat_i", "arm", "question", "judges", "verdict",
-                               "override_note", "mis_refusal", "fidelity_ok", "error",
-                               "answer", "trace", "duration_s")}
+            {
+                **{k: r[k] for k in ("id", "repeat_i", "arm", "question", "judges",
+                                     "verdict", "override_note", "mis_refusal",
+                                     "fidelity_ok", "error", "answer", "trace",
+                                     "duration_s")},
+                # human_review 开启时保留自动裁决轨迹（挂起/逐次裁决）
+                **({"human_gate": r["human_gate"]} if r.get("human_gate") else {}),
+            }
             for r in rows
         ],
         "gates": gates,

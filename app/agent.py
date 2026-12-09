@@ -39,8 +39,10 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import threading
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TypedDict
 
 from json_repair import repair_json
@@ -554,13 +556,26 @@ def _make_nodes(processor, model: str):
         本节点从头重跑、interrupt 返回裁决值。裁决语义：
           "accept" -> human_accepted=True，路由到 finalize 采纳当前最佳答案结束；
           其他（如 "retry"）-> 路由到 rewrite_query 继续改写重试。
+
+        裁决信息透明化（反盲采纳）：payload 除挂起轮信息外，补充 accept 实际
+        采纳对象的同步快照——best_answer（历史最优轮答案文本，截断展示）、
+        best_confidence（被采纳轮置信度，与挂起轮 confidence 可能不同）、
+        original_question（原始问题，多轮改写后 query 已偏离，供人工对照）。
+        evaluate_answer 先于本节点执行且首轮必回填 best_*，故取值有保底。
         """
+        # 采纳对象快照：accept 时 finalize 取的正是 best_answer_dict（历史最优轮）；
+        # 兜底当前轮 answer_dict 以防 best 未回填的边界情况
+        best = state.get("best_answer_dict") or state.get("answer_dict") or {}
         decision = interrupt({
             "type": "low_confidence",
             "attempt": state.get("attempt", 0),
             "query": state["question"],
             "confidence": state.get("confidence") or {},
             "critique": (state.get("confidence") or {}).get("critique", ""),
+            # 反盲采纳三字段：采纳对象答案文本（截断）、被采纳轮置信度、原始问题
+            "best_answer": (best.get("final_answer", "") or "")[:500],
+            "best_confidence": state.get("best_confidence") or {},
+            "original_question": state.get("original_question") or "",
             "options": ["accept", "retry"],
         })
         return {"human_accepted": str(decision).strip().lower() == "accept"}
@@ -732,8 +747,48 @@ class InterruptStateError(Exception):
     SSE 层据此透传原文提示，不套“推理失败:”前缀。
     """
 
+class ResumeTokenError(Exception):
+    """人机中断裁决 token 校验失败（缺失/不匹配/已被消费）。
+
+    归属校验防护：防止仅凭 session_id 越权裁决他人会话的挂起；
+    api 层据此返回 403。
+    """
+
 _SESSION_LOCKS: dict[str, threading.Lock] = {}
 _SESSION_LOCKS_GUARD = threading.Lock()
+
+# 人机中断一次性裁决 token：session_id -> 挂起时下发的 token。
+# 挂起时生成并随 payload 下发；裁决恢复时校验并消费（一次性）。
+# 进程内字典（单实例部署，与 sqlite checkpointer 定位一致；多实例部署
+# 需迁移到共享存储，同 PostgresSaver 升级路径）。
+_RESUME_TOKENS: dict[str, str] = {}
+_RESUME_TOKENS_GUARD = threading.Lock()
+
+
+def _set_resume_token(session_id: str, token: str) -> None:
+    """记录会话当前挂起对应的裁决 token。"""
+    with _RESUME_TOKENS_GUARD:
+        _RESUME_TOKENS[session_id] = token
+
+
+def _clear_resume_token(session_id: str) -> None:
+    """清除会话的裁决 token（裁决完成/挂起放弃时调用）。"""
+    with _RESUME_TOKENS_GUARD:
+        _RESUME_TOKENS.pop(session_id, None)
+
+
+def consume_resume_token(session_id: str, token: str | None) -> bool:
+    """一次性消费人机中断裁决 token：匹配即删除并返回 True。
+
+    采用 secrets.compare_digest 常量时间比较防时序侧信道；不匹配时
+    保留原 token（不因失败尝试误删真 token，合法持有者仍可继续）。
+    """
+    with _RESUME_TOKENS_GUARD:
+        expected = _RESUME_TOKENS.get(session_id)
+        if expected and token and secrets.compare_digest(expected, token):
+            _RESUME_TOKENS.pop(session_id, None)
+            return True
+        return False
 
 
 def _get_session_lock(session_id: str) -> threading.Lock:
@@ -745,6 +800,25 @@ def _get_session_lock(session_id: str) -> threading.Lock:
             lock = threading.Lock()
             _SESSION_LOCKS[session_id] = lock
         return lock
+
+
+def _is_interrupt_stale(snapshot, timeout_seconds: float) -> bool:
+    """判断 interrupt 挂起是否已超时（挂起孤儿兜底判定）。
+
+    snapshot.created_at 为 ISO 字符串（UTC 带 +00:00 偏移）；解析失败、缺失
+    或 timeout<=0 时一律返回 False（保守策略：时钟异常时不误放活挂起）。
+    """
+    created_at = getattr(snapshot, "created_at", None)
+    if not created_at or timeout_seconds <= 0:
+        return False
+    try:
+        created = datetime.fromisoformat(str(created_at))
+        if created.tzinfo is None:
+            # naive 时间戳按 UTC 补齐，避免与 aware now 混算抛异常
+            created = created.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - created).total_seconds() > timeout_seconds
+    except (ValueError, TypeError):
+        return False
 
 
 def build_agent_graph(processor, model: str = "qwen-plus",
@@ -837,9 +911,22 @@ class ToolAgent:
         # 判定依据：真实 interrupt 挂起的快照 interrupts 非空。注意不能用 next 判定——
         # 节点异常半程停摆的 thread 同样 next 非空，普通请求应保留整图重跑自愈行为。
         # 会话级互斥锁串行化"检查 + invoke"，避免并发请求在检查与执行之间穿透防护。
+        # 挂起孤儿超时兜底：超过 human_review_timeout_seconds 未裁决的挂起视为放弃
+        # ——普通请求放行整图重跑自愈，resume 拒绝提示重新提问。
+        retry_cfg = retry_config or {}
+        timeout_seconds = float(retry_cfg.get("human_review_timeout_seconds", 1800))
         with _get_session_lock(session_id or "default"):
             snapshot = self.graph.get_state(config)
             pending = bool(snapshot.interrupts) if snapshot is not None else False
+            if pending and _is_interrupt_stale(snapshot, timeout_seconds):
+                pending = False
+                # 挂起已放弃：同步清除裁决 token，防止旧 token 残留误用
+                _clear_resume_token(session_id or "default")
+                if resume is not None:
+                    raise InterruptStateError(
+                        "人工裁决挂起已超时自动放弃，原裁决窗口失效，"
+                        "请正常提问重新发起"
+                    )
             if pending and resume is None:
                 raise InterruptStateError(
                     "当前会话存在待人工裁决的挂起，请先携带 resume_decision"
@@ -854,8 +941,11 @@ class ToolAgent:
             if resume is not None:
                 # 断点续跑：从 checkpoint 恢复，human_gate 节点的 interrupt 返回裁决值
                 final_state = self.graph.invoke(Command(resume=resume), config=config)
+                # 锁内立即清除当前裁决 token：锁的串行化保证此清除发生在任何
+                # 并发请求（如恢复后同 session 的新挂起）写入新 token 之前，
+                # 避免锁外延迟清除误删并发新挂起刚下发的 token
+                _clear_resume_token(session_id or "default")
             else:
-                retry_cfg = retry_config or {}
                 initial_state: AgentState = {
                     "question": question,
                     "kind": kind,
@@ -887,13 +977,21 @@ class ToolAgent:
                 final_state = self.graph.invoke(initial_state, config=config)
 
         # 人机 interrupt 挂起：invoke 提前返回且带 __interrupt__，
-        # 上游据此向客户端推送 interrupt 事件，等待携带裁决的 resume 请求
+        # 上游据此向客户端推送 interrupt 事件，等待携带裁决的 resume 请求。
+        # 挂起即生成一次性裁决 token 随 payload 下发（归属校验用，见
+        # consume_resume_token）；resume 重试后再次挂起同样走此路径换新 token。
+        # resume 的 token 清除已在锁内 invoke 之后完成（见上方锁块）
         interruptions = final_state.get("__interrupt__")
         if interruptions:
             payload = interruptions[0].value
+            if not isinstance(payload, dict):
+                payload = {"value": payload}
+            token = secrets.token_urlsafe(16)
+            _set_resume_token(session_id or "default", token)
+            payload["resume_token"] = token
             return {
                 "interrupted": True,
-                "interrupt": payload if isinstance(payload, dict) else {"value": payload},
+                "interrupt": payload,
                 "final_answer": "",
             }, []
 

@@ -8,17 +8,15 @@ checkpointer，全程零 LLM 调用，P1/P2 两个场景全绿即门禁通过：
      （is_confidence_passed(0.5, 1.0)=False）。挂起断言：interrupted=true、
      payload 含 query/confidence/attempt/critique/options、无半截脏答案
      （final_answer==""、contexts==[]）。accept 断言：forced_exit=false、
-     total_attempts 保持挂起前轮数、答案置信度==挂起时 payload 的 confidence
-     （即 best_confidence）。
-     注：interrupt payload（app/agent.py human_gate 节点）不含候选答案文本，
-     故"答案==候选答案"断言降级为校验 best_confidence 一致性（SPEC 既定口径）。
+     total_attempts 保持挂起前轮数、答案==payload.best_answer（正口径：
+     裁决信息透明化后，人工在挂起时即可看到 accept 将采纳的答案文本）。
   P2 挂起 -> resume retry：断言改写追加轮元数据（rounds 增至 2 轮、第一轮
      strategy/rationale 已回填）、链路不中断（最终产出完整答案与信封）、
      forced_exit=false。
 
-payload 字段核实结论（开工前核实，app/agent.py human_gate 与 app/services.py
-SSE interrupt 事件）：{type, attempt, query, confidence, critique, options}，
-type=low_confidence，无候选答案文本。
+payload 字段核实结论（反盲采纳修复后）：{type, attempt, query, confidence,
+critique, best_answer, best_confidence, original_question, options}，
+type=low_confidence，含 accept 采纳对象答案文本（截断 500 字）。
 
 用法（项目根目录、no1 环境）：
     python scripts/eval/human_gate_eval.py
@@ -153,10 +151,20 @@ def run_p1() -> None:
     _check("P1", "payload 含 query/confidence/attempt/critique/options",
            all(k in payload for k in ("query", "confidence", "attempt", "critique", "options")),
            f"keys={sorted(payload.keys())}")
+    # 反盲采纳断言：采纳对象三字段齐全且取值正确
+    _check("P1", "payload 含 best_answer/best_confidence/original_question",
+           all(k in payload for k in ("best_answer", "best_confidence", "original_question")),
+           f"keys={sorted(payload.keys())}")
     _check("P1", "payload type=low_confidence", payload.get("type") == "low_confidence")
     _check("P1", "payload attempt=1", payload.get("attempt") == 1)
     _check("P1", "payload confidence.overall=0.5",
            (payload.get("confidence") or {}).get("overall") == 0.5)
+    _check("P1", "payload best_answer=采纳对象答案文本",
+           payload.get("best_answer") == "1.07%")
+    _check("P1", "payload best_confidence.overall=0.5",
+           (payload.get("best_confidence") or {}).get("overall") == 0.5)
+    _check("P1", "payload original_question=原始问题",
+           payload.get("original_question") == QUESTION)
     _check("P1", "无半截脏答案（final_answer 为空）", ans.get("final_answer") == "")
     _check("P1", "无半截脏答案（contexts 为空）", ctx == [])
 
@@ -168,10 +176,9 @@ def run_p1() -> None:
     _check("P1", "accept 后产出答案", ans2.get("final_answer") == "1.07%")
     _check("P1", "forced_exit=false（人工采纳结束）", rm.get("forced_exit") is False)
     _check("P1", "total_attempts 保持挂起前 1 轮", rm.get("total_attempts") == 1)
-    # 降级断言（payload 无候选答案文本）：答案置信度 == 挂起时 best_confidence
-    _check("P1", "best_confidence 一致（降级口径）",
-           (ans2.get("confidence") or {}).get("overall")
-           == (payload.get("confidence") or {}).get("overall") == 0.5)
+    # 正口径断言：accept 输出答案 == 挂起时 payload 预告的采纳对象答案文本
+    _check("P1", "答案==payload.best_answer（正口径）",
+           ans2.get("final_answer") == payload.get("best_answer"))
     _check("P1", "accept 后未再评估/改写", len(_eval_calls) == 1 and len(_rewrite_calls) == 0)
 
 
@@ -206,6 +213,94 @@ def run_p2() -> None:
     _check("P2", "达标轮置信度写回", (ans2.get("confidence") or {}).get("overall") == 0.9)
 
 
+def run_p3() -> None:
+    """P3：挂起孤儿超时兜底——timeout 极小时挂起立即视为放弃。
+
+    覆盖两条路径：普通请求放行整图重跑自愈（再次低置信挂起）、超时后
+    resume 被拒；另对超时判定纯函数做边界断言（旧/新时间戳/缺失/非法）。
+    """
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from app.agent import ToolAgent, InterruptStateError, _is_interrupt_stale
+
+    config = {"enable": True, "max_retries": 2, "threshold": 1.0,
+              "eval_model": "m", "rewrite_model": "m", "human_review": True,
+              "human_review_timeout_seconds": 0.001}
+    _eval_scores[:] = [0.5]
+    agent = ToolAgent(processor=_FakeProcessor())
+    ans, _ = agent.answer(QUESTION, session_id="d4-p3", retry_config=config)
+    _check("P3", "挂起 interrupted=true", ans.get("interrupted") is True)
+
+    # 挂起已超时（0.001s 早过）：普通请求应放行整图重跑自愈，不再被 409 拦截
+    agent2 = ToolAgent(processor=_FakeProcessor())
+    _eval_scores[:] = [0.5]
+    ans2, _ = agent2.answer(QUESTION, session_id="d4-p3", retry_config=config)
+    _check("P3", "超时后普通请求放行自愈（重跑再次挂起）",
+           ans2.get("interrupted") is True)
+
+    # 超时后 resume：拒绝并提示重新提问
+    try:
+        ToolAgent(processor=_FakeProcessor()).answer(
+            QUESTION, session_id="d4-p3", resume="accept", retry_config=config)
+        _check("P3", "超时后 resume 被拒", False, "未抛 InterruptStateError")
+    except InterruptStateError as e:
+        _check("P3", "超时后 resume 被拒", "已超时自动放弃" in str(e), str(e))
+
+    # 纯函数边界断言：旧时间戳/新时间戳/缺失/非法字符串
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(seconds=3600)).isoformat()
+    fresh = (now - timedelta(seconds=1)).isoformat()
+    _check("P3", "纯函数：1 小时前挂起判超时", _is_interrupt_stale(SimpleNamespace(created_at=old), 1800))
+    _check("P3", "纯函数：1 秒前挂起未超时", not _is_interrupt_stale(SimpleNamespace(created_at=fresh), 1800))
+    _check("P3", "纯函数：created_at 缺失不判超时", not _is_interrupt_stale(SimpleNamespace(created_at=None), 1800))
+    _check("P3", "纯函数：非法时间串不判超时", not _is_interrupt_stale(SimpleNamespace(created_at="not-a-date"), 1800))
+
+
+def run_p4() -> None:
+    """P4：一次性裁决 token（归属校验防护）——生成/消费/一次性/错误不误删。
+
+    eval 直连 agent.answer（agent 层不做 token 校验，token 是 web 边界防护），
+    故本场景验证：挂起时 token 随 payload 下发并记录、resume 正常完成后清除、
+    consume_resume_token 的消费语义（一次性、错误尝试不误删真 token）。
+    """
+    from app.agent import ToolAgent, consume_resume_token, _clear_resume_token, \
+        _RESUME_TOKENS
+
+    config = {"enable": True, "max_retries": 2, "threshold": 1.0,
+              "eval_model": "m", "rewrite_model": "m", "human_review": True}
+    _eval_scores[:] = [0.5]
+    agent = ToolAgent(processor=_FakeProcessor())
+    ans, _ = agent.answer(QUESTION, session_id="d4-p4", retry_config=config)
+    payload = ans.get("interrupt") or {}
+
+    # 挂起即生成 token：payload 下发 + 模块级记录
+    token = payload.get("resume_token")
+    _check("P4", "payload 含 resume_token", bool(token))
+    _check("P4", "token 已记录（session 索引）", _RESUME_TOKENS.get("d4-p4") == token)
+
+    # consume 语义：正确 token 一次成功、二次失败（一次性）
+    _check("P4", "正确 token 首次消费成功", consume_resume_token("d4-p4", token))
+    _check("P4", "token 二次消费失败（一次性）", not consume_resume_token("d4-p4", token))
+
+    # 错误尝试不误删：重新挂起换新 token，错误尝试后真 token 仍可用
+    _eval_scores[:] = [0.5]
+    ans2, _ = agent.answer(QUESTION, session_id="d4-p4-b", retry_config=config)
+    token2 = (ans2.get("interrupt") or {}).get("resume_token")
+    _check("P4", "再次挂起换新 token", bool(token2) and token2 != token)
+    _check("P4", "错误 token 校验失败", not consume_resume_token("d4-p4-b", "wrong-token"))
+    _check("P4", "错误尝试不误删真 token", consume_resume_token("d4-p4-b", token2))
+
+    # resume 正常完成后清除：accept 完成（直连 agent 层，无 token 校验）
+    _eval_scores[:] = [0.5]
+    ans3, _ = agent.answer(QUESTION, session_id="d4-p4-c", retry_config=config)
+    _RESUME_TOKENS["d4-p4-c"] = "stub-token"
+    _eval_scores[:] = [0.9]
+    ToolAgent(processor=_FakeProcessor()).answer(QUESTION, session_id="d4-p4-c",
+                                                 resume="accept", retry_config=config)
+    _check("P4", "resume 正常完成后 token 清除", "d4-p4-c" not in _RESUME_TOKENS)
+
+
 def main() -> int:
     _install_stubs()
 
@@ -217,18 +312,30 @@ def main() -> int:
     _rewrite_calls.clear()
     run_p2()
 
+    _eval_calls.clear()
+    _rewrite_calls.clear()
+    run_p3()
+
+    _eval_calls.clear()
+    _rewrite_calls.clear()
+    run_p4()
+
     passed = sum(1 for c in _checks if c["pass"])
     total = len(_checks)
     report = {
         "payload_field_verification": {
             "source": "app/agent.py human_gate 节点 interrupt 负载 + "
                       "app/services.py SSE interrupt 事件",
-            "fields": ["type", "attempt", "query", "confidence", "critique", "options"],
-            "contains_candidate_answer": False,
-            "conclusion": "payload 不含候选答案文本，P1 断言降级为校验 best_confidence 一致性",
+            "fields": ["type", "attempt", "query", "confidence", "critique",
+                       "best_answer", "best_confidence", "original_question", "options"],
+            "contains_candidate_answer": True,
+            "conclusion": "payload 含 accept 采纳对象答案文本与被采纳轮置信度"
+                          "（反盲采纳），P1 断言采用答案文本一致性正口径",
         },
         "scenes": {"P1": "确定性挂起(threshold=1.0) -> resume accept",
-                   "P2": "挂起 -> resume retry"},
+                   "P2": "挂起 -> resume retry",
+                   "P3": "挂起孤儿超时兜底(timeout=0.001s) -> 普通请求放行自愈 / resume 拒绝",
+                   "P4": "一次性裁决 token（生成/消费/一次性/错误不误删/完成清除）"},
         "checks": _checks,
         "passed": passed,
         "total": total,
@@ -243,7 +350,7 @@ def main() -> int:
     if passed != total:
         print("存在未过断言项。")
         return 1
-    print("D4 门禁通过：P1/P2 全绿。")
+    print("D4 门禁通过：P1/P2/P3/P4 全绿。")
     return 0
 
 

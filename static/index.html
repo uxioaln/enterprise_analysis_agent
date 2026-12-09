@@ -98,6 +98,9 @@
     .interrupt-box { margin-top: 8px; padding: 8px; background: #fff7e0; border: 1px solid #ffe58f; border-radius: 6px; font-size: 12px; color: #976c0a; }
     .interrupt-box .actions { margin-top: 6px; display: flex; gap: 8px; }
     .interrupt-box button { padding: 4px 10px; font-size: 12px; border-radius: 4px; }
+    .interrupt-box .row { margin: 2px 0; }
+    .interrupt-box .label { font-weight: 600; }
+    .interrupt-box pre { margin: 4px 0; padding: 6px; background: #fffbe6; border-radius: 4px; white-space: pre-wrap; word-break: break-all; max-height: 120px; overflow-y: auto; }
     .btn-accept { background: #2a7a3a; color: #fff; }
     .btn-retry { background: #c0392b; color: #fff; }
 
@@ -435,6 +438,8 @@
 
     // ===== 聊天发送：fetch + ReadableStream 解析 SSE =====
     let sending = false;
+    // 挂起时 interrupt payload 下发的一次性裁决 token（resume 请求携带做归属校验）
+    let pendingResumeToken = null;
     async function sendChat(resumeDecision) {
       if (sending) return;
       const company = chatCompany.value.trim();
@@ -460,7 +465,12 @@
 
       const sessionId = getSessionId();
       const body = { session_id: sessionId, question: question };
-      if (resumeDecision) body.resume_decision = resumeDecision;
+      if (resumeDecision) {
+        body.resume_decision = resumeDecision;
+        // 裁决归属校验：携带挂起时下发的一次性 token
+        body.resume_token = pendingResumeToken;
+        pendingResumeToken = null;
+      }
 
       const { msg, bubble, answer } = createAssistantBubble();
       answer.classList.add("pending");
@@ -579,16 +589,63 @@
           }
           break;
         case "interrupt": {
-          // 人机中断：弹出裁决按钮，用户点击后用 resume_decision 续跑
+          // 人机中断：结构化裁决卡片（分数/查询对照/评估反思/采纳对象答案摘要），
+          // 用户点击后用 resume_decision 续跑；全部用 textContent 渲染，防注入
           answer.classList.remove("pending");
+          const p = data.payload || {};
+          // 保存挂起下发的一次性裁决 token，供 resume 请求做归属校验
+          pendingResumeToken = p.resume_token || null;
           const box = document.createElement("div");
           box.className = "interrupt-box";
-          box.textContent = "低置信度，需人工裁决。payload=" + JSON.stringify(data.payload || {});
+          const fmt = (v) => (typeof v === "number" ? v.toFixed(2) : "-");
+
+          const title = document.createElement("div");
+          title.className = "row";
+          title.textContent = "低置信度，需人工裁决（第 " + (p.attempt ?? "-") + " 轮）";
+          box.appendChild(title);
+
+          const score = document.createElement("div");
+          score.className = "row";
+          score.textContent = "挂起轮 overall=" + fmt((p.confidence || {}).overall)
+            + "，被采纳轮 overall=" + fmt((p.best_confidence || {}).overall);
+          box.appendChild(score);
+
+          // 查询对照：多轮改写后当前查询可能偏离原始问题，展示两行供对照
+          const orig = document.createElement("div");
+          orig.className = "row";
+          orig.textContent = "原始问题：" + (p.original_question || "-");
+          box.appendChild(orig);
+          if (p.query && p.original_question && p.query !== p.original_question) {
+            const cur = document.createElement("div");
+            cur.className = "row";
+            cur.textContent = "本轮查询（已改写）：" + p.query;
+            box.appendChild(cur);
+          }
+
+          if (p.critique) {
+            const cr = document.createElement("div");
+            cr.className = "row";
+            cr.textContent = "评估反思：" + p.critique;
+            box.appendChild(cr);
+          }
+
+          // 采纳对象答案摘要（可折叠）：accept 实际采纳历史最优轮答案，非挂起轮
+          if (p.best_answer) {
+            const det = document.createElement("details");
+            const sum = document.createElement("summary");
+            sum.textContent = "采纳对象答案摘要（accept 将输出此答案）";
+            const pre = document.createElement("pre");
+            pre.textContent = p.best_answer;
+            det.appendChild(sum);
+            det.appendChild(pre);
+            box.appendChild(det);
+          }
+
           const actions = document.createElement("div");
           actions.className = "actions";
           const btnAccept = document.createElement("button");
           btnAccept.className = "btn-accept";
-          btnAccept.textContent = "采纳当前答案";
+          btnAccept.textContent = "采纳历史最优答案";
           btnAccept.onclick = () => { box.remove(); sendChat("accept"); };
           const btnRetry = document.createElement("button");
           btnRetry.className = "btn-retry";

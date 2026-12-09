@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from app.celery_app import celery_app
-from app.agent import InterruptStateError
+from app.agent import InterruptStateError, ResumeTokenError
 from app.schemas import (
     ChatRequest,
     ChatResponse,
@@ -360,11 +360,15 @@ async def chat(
                 body.question,
                 session_id=body.session_id,
                 resume_decision=body.resume_decision,
+                resume_token=body.resume_token,
             )
         except InterruptStateError as e:
             # 人机中断状态防护（挂起/裁决状态不匹配）：以 409 返回可读错误；
             # 业务参数校验的 ValueError 不在捕获范围，保持原有 500 语义不混入 409
             raise HTTPException(status_code=409, detail=str(e))
+        except ResumeTokenError as e:
+            # 裁决 token 归属校验失败（缺失/不匹配/已消费）：403 拒绝越权裁决
+            raise HTTPException(status_code=403, detail=str(e))
         elapsed = time.time() - t0
         # 人机 interrupt 挂起：图已落断点，直接返回 interrupt 负载，不写会话历史；
         # 客户端携带 resume_decision 重新请求即可从断点恢复
@@ -409,10 +413,11 @@ async def chat(
         )
 
     # 注入 Request 对象供 process_chat 检测客户端断开，断开后立即取消模型流；
-    # resume_decision 透传用于人机 interrupt 后的断点恢复
+    # resume_decision / resume_token 透传用于人机 interrupt 后的断点恢复与裁决归属校验
     generator = process_chat(
         service, storage, body.session_id, body.question,
         request=request, resume_decision=body.resume_decision,
+        resume_token=body.resume_token,
     )
     return StreamingResponse(
         generator,

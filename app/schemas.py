@@ -19,6 +19,12 @@ class ChatRequest(BaseModel):
         description="人机中断裁决（仅上一轮返回 interrupt 后携带）：accept=采纳当前最佳答案结束，retry=继续改写重试；"
                     "携带时 question 仍需传原问题但不参与重跑，图从 checkpointer 断点恢复",
     )
+    resume_token: Optional[str] = Field(
+        default=None,
+        description="挂起时 interrupt 事件 payload 下发的一次性裁决 token；"
+                    "携带 resume_decision 时必填，用于裁决归属校验（防越权裁决他人会话挂起），"
+                    "校验通过即消费失效",
+    )
 
     @field_validator("session_id")
     @classmethod
@@ -49,6 +55,17 @@ class ChatRequest(BaseModel):
         if v not in ("accept", "retry"):
             raise ValueError("resume_decision 仅允许 accept 或 retry")
         return v
+
+    @field_validator("resume_token")
+    @classmethod
+    def validate_resume_token(cls, v: Optional[str]) -> Optional[str]:
+        """校验裁决 token：非空长度上限 128，纯装饰性清洗（真校验在 services 层比对）"""
+        if v is None:
+            return v
+        v = v.strip()
+        if len(v) > 128:
+            raise ValueError("resume_token 长度超限")
+        return v or None
 
 
 class ConfidenceScore(BaseModel):
